@@ -10,7 +10,7 @@ Express app ── Hub (WS clients, replay buffer, heartbeat)
   │     ├─ simulator loop (2.0–2.5 s, lock holder only) ──► ball insert ──► publish
   │     ├─ prediction window + scoring (same mutex as ball recording)
   │     └─ CommentaryService (batched, budgeted, background queue)
-  ├─ Auth (bcrypt + JWT, role read from DB per request)
+  ├─ Auth (native scrypt + JWT, role from DB with 60s cache)
   ├─ Chat (rate limit + blocklist/LLM moderation before broadcast)
   └─ Ask (LLM/keyword intent → code-built answer from match data)
   │
@@ -34,7 +34,8 @@ Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted
   window from stored balls. API, WS snapshot, ask and scoring all use it, so
   they can never disagree, and state is rebuildable after any restart.
 - **Race-free reconnect** (`src/server/hub.ts`): subscribe + buffer first,
-  replay `seq > since` from the indexed DB query, send snapshot, flush the
+  replay `seq > since` from memory when covered (indexed DB query only for
+  older seqs), send snapshot, flush the
   buffer dropping already-sent seqs, then go live. No gaps, no duplicates
   (proven by `tests/reconnect.test.ts`).
 - **Prediction locking**: ball recording and prediction creation share one
@@ -64,7 +65,7 @@ Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted
 
 ## Data model
 
-`User` (email unique, bcrypt hash, role fan/admin) · `Match` (id `demo`,
+`User` (email unique, scrypt password hash — legacy bcrypt hashes still verify, role fan/admin) · `Match` (id `demo`,
 teams, currentCycle, lock fields) · `Ball` (matchId+seq unique, cycle,
 innings, over, ball, legal, striker/non-striker/bowler, batterRuns, extras,
 extraType, runs, wicket details, commentary + source, timestamp) ·
@@ -81,3 +82,22 @@ scored) · `ChatMessage` (match, user, name snapshot, text).
   Redis; set `REDIS_URL` before scaling to multiple instances.
 - Replay and balls endpoints cap at 2000 rows per request (egress); clients
   resume from their last seq, so this never bites in normal use.
+
+
+## Performance on Render Free (0.1 CPU)
+
+Measured live: one signup took 31.4s with pure-JS bcryptjs (cost 10 blocks
+the event loop; ~137ms on a full local core). Fixes:
+
+- **Passwords**: native `crypto.scrypt` (threadpool, async), N=8192 r=8 p=1
+  (~28ms locally, ~8 MiB). Self-describing format; legacy bcrypt hashes
+  still verify. Admin seed hashes only when creating the admin, not per boot.
+- **Queries per ball: 1** (the ball insert). Prediction scoring queries run
+  only when predictions are pending *and* an over/innings just completed
+  (pending count tracked in memory). Commentary persistence is one batched
+  raw UPDATE every ~5s/10 lines, off the ball path.
+- **Broadcast**: each WS message is JSON-stringified once and the same string
+  sent to all clients. Balls replay and chat history serve from memory
+  (DB only for older seqs / at boot). Auth user lookup is cached 60s.
+- **Logs**: slow requests (>1s), slow ball inserts and slow simulator ticks
+  (>500ms) are logged with path/seq + ms for diagnosis.

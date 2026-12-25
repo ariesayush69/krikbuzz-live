@@ -5,7 +5,7 @@ fan chat and "ask the match". A demo T20 match (invented teams: Neem City
 Strikers v Riverbend Royals) is **always live** — one ball every 2.0–2.5
 seconds, looping forever, `seq` never resets.
 
-**Live URL:** _to be added after first deploy (Render Free, Singapore)._
+**Live URL:** https://krikbuzz-live-9t8k.onrender.com (Render Free, Singapore).
 
 Stack: TypeScript strict, Node + Express + `ws` + Zod, Prisma, React + Vite +
 Tailwind, one service serving API + `/ws` + built frontend. Redis optional
@@ -46,9 +46,16 @@ Load test reports missed balls and p50/p95/max latency from server timestamp.
 
 ## Deploy (free route: Render Free + Neon Free + Gemini free tier)
 
-1. **Neon**: create a free project (0.25 CU). Copy the **pooled** connection
-   string → `DATABASE_URL` (add `?sslmode=require&connection_limit=5` for a
-   small pool) and the **direct** string → `DIRECT_URL` (migrations).
+1. **Neon**: create a free project (0.25 CU fixed) **in AWS Asia Pacific
+   (Singapore)** — same region as the Render service; a region mismatch adds
+   cross-region latency to every query. Copy the **pooled** connection
+   string → `DATABASE_URL` and append exactly
+   `?sslmode=require&pgbouncer=true&connection_limit=5`
+   (`pgbouncer=true` is required for Prisma through Neon's pooler, otherwise
+   prepared-statement churn can stall queries; keep the pool small on the
+   free compute). Copy the **direct** string → `DIRECT_URL` (migrations,
+   no pgbouncer params). Note Neon free scales to zero after 5 min idle —
+   the simulator's ball insert every ~2.5s keeps it awake while the app is up.
 2. **Gemini**: create a free API key in Google AI Studio. It goes **only**
    into Render env as `GEMINI_API_KEY` — never in code, git or logs.
 3. **Render**: New → Blueprint → this repo (`render.yaml`: free plan,
@@ -67,6 +74,21 @@ Load test reports missed balls and p50/p95/max latency from server timestamp.
    (current cycle only) and `seq` continues — it never resets.
 5. After deploy: run the 50-client load test against the live URL and record
    latency (command above).
+
+### Performance notes (0.1 CPU)
+
+Password hashing is native scrypt (N=8192, async threadpool; legacy bcrypt
+hashes still verify) — pure-JS bcrypt took 31.4s for one live signup.
+Per ball there is exactly **1 DB query** (the insert): prediction scoring
+only queries when predictions are pending and an over/innings completed, and
+commentary writes are batched into one UPDATE every ~5s. Broadcast
+stringifies each message once for all clients; balls/chat/auth serve from
+memory caches. DB-backed requests can still stall if the Neon pooler/region
+is misconfigured (measured: in-memory endpoints ~0.5s while one DB lookup
+took ~132s) — check `DATABASE_URL` params above and Neon region first;
+`slow_db_query` / `slow_ball_insert` / `slow_request` logs show where time
+goes. Load test from a clean vantage point: GitHub Actions →
+"Load test (live URL)" workflow (50 clients × 120s by default).
 
 ### Free-tier trade-offs (honest)
 
