@@ -48,6 +48,16 @@ export class MatchService {
   /** Unscored predictions, tracked in memory: zero pending = zero scoring
    *  queries per ball (was a findMany on every ball). */
   pendingPredictions = 0;
+  /** In-memory user index (email -> user incl. hash), loaded at boot and
+   *  updated on signup: login does ZERO DB queries. On Render Free each
+   *  Prisma query costs ~1-2s of throttled query-engine CPU, so removing
+   *  queries beats tuning them. (Single instance; a user created elsewhere
+   *  is fetched once on index miss and then indexed.) */
+  userIndex = new Map<string, { id: string; email: string; name: string; role: string; passwordHash: string }>();
+  /** Prediction reservations made under the ball mutex; DB insert happens
+   *  outside the mutex in the background (unique constraint still guards). */
+  private reservedPredictions = new Set<string>();
+  private predictionInserts = new Set<Promise<void>>();
   /** Last-50 chat cache, seeded at boot; GET chat never queries the DB. */
   chatCache: { id: string; userId: string; name: string; text: string; createdAt: string }[] = [];
   private commentaryQueue = new Map<number, { text: string; source: string }>();
@@ -88,7 +98,14 @@ export class MatchService {
     }
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
-    this.pendingPredictions = await this.prisma.prediction.count({ where: { matchId: MATCH_ID, scored: false } }).catch(() => 0);
+    const users = await this.prisma.user.findMany().catch(() => []);
+    for (const u of users) this.userIndex.set(u.email, u);
+    const pendingRows = await this.prisma.prediction.findMany({
+      where: { matchId: MATCH_ID, scored: false },
+      select: { userId: true, cycle: true, innings: true, over: true },
+    }).catch(() => []);
+    this.pendingPredictions = pendingRows.length;
+    for (const r of pendingRows) this.reservedPredictions.add(`${r.userId}|${r.cycle}|${r.innings}|${r.over}`);
     const chatRows = await this.prisma.chatMessage.findMany({
       where: { matchId: MATCH_ID }, orderBy: { createdAt: 'desc' }, take: 50,
     }).catch(() => []);
@@ -285,6 +302,9 @@ export class MatchService {
    *  early. Idempotent: only unscored rows are touched. */
   async scoreCompletedOvers() {
     if (!this.scorecard || this.pendingPredictions <= 0) return;
+    // Reserved predictions insert in the background; make sure they are in
+    // the DB before scoring queries for them.
+    if (this.predictionInserts.size) await Promise.allSettled([...this.predictionInserts]);
     const pending = await this.prisma.prediction.findMany({
       where: { matchId: MATCH_ID, scored: false },
       take: 500,
@@ -348,25 +368,61 @@ export class MatchService {
     this.leaderboardCache = sorted.map((e, i) => ({ rank: i + 1, userId: e.userId, name: e.name, points: e.points }));
   }
 
-  /** Create a prediction under the same mutex that records balls: the window
-   *  check and insert are atomic w.r.t. the first delivery of the over. */
+  registerUser(u: { id: string; email: string; name: string; role: string; passwordHash: string }) {
+    this.userIndex.set(u.email, u);
+  }
+
+  /** Prediction window-lock semantics: validation + reservation happen
+   *  under the same mutex that records balls (so a prediction can never
+   *  slip in after the first ball of its over), but the DB insert runs
+   *  OUTSIDE the mutex in the background — the request no longer waits on
+   *  Neon or queues behind a ball insert. The DB unique constraint
+   *  (userId,matchId,cycle,innings,over) still guards duplicates across
+   *  restarts; reservations are seeded from pending rows at boot. */
   async createPrediction(userId: string, innings: number, over: number, bucket: Bucket) {
-    return this.mutex.run(async () => {
+    const started = Date.now();
+    const reserved = await this.mutex.run(async () => {
+      const mutexWaitMs = Date.now() - started;
       const window = this.scorecard!.predictionWindow;
       if (innings !== window.innings || over !== window.over) {
-        return { ok: false as const, status: 409, error: `Prediction window is for innings ${window.innings}, over ${window.over}; that over is locked or not open yet.` };
+        return { ok: false as const, status: 409, mutexWaitMs, error: `Prediction window is for innings ${window.innings}, over ${window.over}; that over is locked or not open yet.` };
       }
-      try {
-        const prediction = await this.prisma.prediction.create({
-          data: { userId, matchId: MATCH_ID, cycle: window.cycle, innings, over, bucket },
-        });
-        this.pendingPredictions += 1;
-        return { ok: true as const, prediction };
-      } catch (err: any) {
-        if (err?.code === 'P2002') return { ok: false as const, status: 409, error: 'You already predicted this over.' };
-        throw err;
+      const key = `${userId}|${window.cycle}|${innings}|${over}`;
+      if (this.reservedPredictions.has(key)) {
+        return { ok: false as const, status: 409, mutexWaitMs, error: 'You already predicted this over.' };
       }
+      this.reservedPredictions.add(key);
+      this.pendingPredictions += 1;
+      return { ok: true as const, mutexWaitMs, key, cycle: window.cycle };
     });
+    console.log(JSON.stringify({ event: 'prediction_timing', ok: reserved.ok, mutexWaitMs: reserved.mutexWaitMs, totalMs: Date.now() - started }));
+    if (!reserved.ok) return reserved;
+    const data = { userId, matchId: MATCH_ID, cycle: reserved.cycle, innings, over, bucket };
+    const insert = (async () => {
+      const dbStarted = Date.now();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          await this.prisma.prediction.create({ data });
+          console.log(JSON.stringify({ event: 'prediction_insert', dbMs: Date.now() - dbStarted, attempt }));
+          return;
+        } catch (err: any) {
+          if (err?.code === 'P2002') return; // already persisted (restart race)
+          if (attempt === 3) {
+            console.error(JSON.stringify({ event: 'prediction_insert_failed', dbMs: Date.now() - dbStarted, error: err instanceof Error ? err.message : String(err) }));
+            this.reservedPredictions.delete(reserved.key);
+            this.pendingPredictions = Math.max(0, this.pendingPredictions - 1);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        }
+      }
+    })();
+    this.predictionInserts.add(insert);
+    void insert.finally(() => this.predictionInserts.delete(insert));
+    return {
+      ok: true as const,
+      prediction: { id: `reserved-${reserved.key}`, ...data, points: 0, scored: false, createdAt: new Date().toISOString() },
+    };
   }
 
   /** Simulator loop: one ball every 2.0-2.5s, forever, resuming immediately

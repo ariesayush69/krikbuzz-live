@@ -50,10 +50,12 @@ Load test reports missed balls and p50/p95/max latency from server timestamp.
    (Singapore)** — same region as the Render service; a region mismatch adds
    cross-region latency to every query. Copy the **pooled** connection
    string → `DATABASE_URL` and append exactly
-   `?sslmode=require&pgbouncer=true&connection_limit=5`
+   `?sslmode=require&pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10`
    (`pgbouncer=true` is required for Prisma through Neon's pooler, otherwise
    prepared-statement churn can stall queries; keep the pool small on the
-   free compute). Copy the **direct** string → `DIRECT_URL` (migrations,
+   free compute; `pool_timeout`/`connect_timeout` bound how long a request
+can queue for a pooled connection instead of stalling for tens of
+seconds). Copy the **direct** string → `DIRECT_URL` (migrations,
    no pgbouncer params). Note Neon free scales to zero after 5 min idle —
    the simulator's ball insert every ~2.5s keeps it awake while the app is up.
 2. **Gemini**: create a free API key in Google AI Studio. It goes **only**
@@ -83,11 +85,20 @@ Per ball there is exactly **1 DB query** (the insert): prediction scoring
 only queries when predictions are pending and an over/innings completed, and
 commentary writes are batched into one UPDATE every ~5s. Broadcast
 stringifies each message once for all clients; balls/chat/auth serve from
-memory caches. DB-backed requests can still stall if the Neon pooler/region
-is misconfigured (measured: in-memory endpoints ~0.5s while one DB lookup
-took ~132s) — check `DATABASE_URL` params above and Neon region first;
-`slow_db_query` / `slow_ball_insert` / `slow_request` logs show where time
-goes. Load test from a clean vantage point: GitHub Actions →
+memory caches. Login reads an in-memory user index (zero DB queries),
+signup is one insert (unique constraint guards duplicates, no pre-check
+query), and predictions reserve under the ball mutex then insert in the
+background — measured live before this: signup 4.7s / login 4.4s /
+prediction 5.2s, almost all of it Prisma query-engine CPU on 0.1 CPU
+(scrypt itself is ~24ms on a full core, ~240ms throttled). DB-backed
+requests can still stall if the Neon pooler/region is misconfigured
+(measured: in-memory endpoints ~0.5s while DB lookups took 37-132s —
+pool queueing behind `connection_limit=5`, a pooler reconnect, or Neon
+compute wake are the plausible mechanisms; not proven which). Auth DB
+calls now have a 6s timeout + one retry, and `auth_timing` /
+`prediction_timing` / `db_timeout_retry` / `slow_ball_insert` /
+`slow_request` logs separate DB time from hashing time so the next
+outlier is attributable. Load test from a clean vantage point: GitHub Actions →
 "Load test (live URL)" workflow (50 clients × 120s by default).
 
 ### Free-tier trade-offs (honest)

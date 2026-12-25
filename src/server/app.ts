@@ -89,35 +89,82 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   }
 
   // ---- Auth (M1) ----
+  // Bounded DB wait + one retry: a stalled pooler connection (the 37s
+  // login outlier) must not hold a request hostage. Logs attribute the
+  // next outlier: dbMs vs hashMs vs totalMs, plus timeout/retry events.
+  async function withDbTimeout<T>(op: string, fn: () => Promise<T>, timeoutMs = 6000): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`db timeout ${op}`)), timeoutMs)),
+        ]);
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.code === 'P2002') throw err; // unique violation: definitive
+        console.warn(JSON.stringify({ event: 'db_timeout_retry', op, attempt, error: err instanceof Error ? err.message : String(err) }));
+      }
+    }
+    throw lastErr;
+  }
+
   app.post('/api/auth/signup', async (req, res) => {
+    const started = Date.now();
     const parsed = signupSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid input', details: parsed.error.issues.map((i) => i.message) });
     const email = parsed.data.email.toLowerCase();
-    const lookupStarted = Date.now();
-    const existing = await prisma.user.findUnique({ where: { email } });
-    const lookupMs = Date.now() - lookupStarted;
-    if (lookupMs > 500) console.warn(JSON.stringify({ event: 'slow_db_query', op: 'signup_lookup', ms: lookupMs }));
-    if (existing) return res.status(409).json({ error: 'email already registered' });
+    // Memory index first (zero DB queries); unique constraint is the
+    // authoritative duplicate guard, so no pre-check query is needed.
+    if (service.userIndex.has(email)) return res.status(409).json({ error: 'email already registered' });
+    const hashStarted = Date.now();
     const passwordHash = await hashPassword(parsed.data.password);
+    const hashMs = Date.now() - hashStarted;
+    const dbStarted = Date.now();
     try {
-      const user = await prisma.user.create({ data: { email, name: parsed.data.name, passwordHash, role: 'fan' } });
+      const user = await withDbTimeout('signup_create', () =>
+        prisma.user.create({ data: { email, name: parsed.data.name, passwordHash, role: 'fan' } }));
+      service.registerUser(user);
+      userCache.set(user.id, { user: publicUser(user), expires: Date.now() + 60_000 });
+      console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
       return res.status(201).json({ token: signToken(user), user: publicUser(user) });
     } catch (err: any) {
-      if (err?.code === 'P2002') return res.status(409).json({ error: 'email already registered' });
+      if (err?.code === 'P2002') {
+        // Either a real duplicate, or our own first attempt landed after a
+        // timeout and the retry hit the unique constraint.
+        const existing = await prisma.user.findUnique({ where: { email } }).catch(() => null);
+        if (existing && existing.passwordHash === passwordHash) {
+          service.registerUser(existing);
+          console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', recovered: true, dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
+          return res.status(201).json({ token: signToken(existing), user: publicUser(existing) });
+        }
+        if (existing) service.registerUser(existing);
+        return res.status(409).json({ error: 'email already registered' });
+      }
       throw err;
     }
   });
 
   app.post('/api/auth/login', async (req, res) => {
+    const started = Date.now();
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid input' });
-    const lookupStarted = Date.now();
-    const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
-    const lookupMs = Date.now() - lookupStarted;
-    if (lookupMs > 500) console.warn(JSON.stringify({ event: 'slow_db_query', op: 'login_lookup', ms: lookupMs }));
-    if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
-      return res.status(401).json({ error: 'invalid email or password' });
+    const email = parsed.data.email.toLowerCase();
+    // Login reads the in-memory user index: zero DB queries on the hot path.
+    let user = service.userIndex.get(email) ?? null;
+    let dbMs = 0;
+    if (!user) {
+      const dbStarted = Date.now();
+      user = await withDbTimeout('login_lookup', () => prisma.user.findUnique({ where: { email } })).catch(() => null);
+      dbMs = Date.now() - dbStarted;
+      if (user) service.registerUser(user);
     }
+    const hashStarted = Date.now();
+    const ok = !!user && (await verifyPassword(parsed.data.password, user.passwordHash));
+    const hashMs = Date.now() - hashStarted;
+    console.log(JSON.stringify({ event: 'auth_timing', op: 'login', cacheHit: dbMs === 0, dbMs, hashMs, totalMs: Date.now() - started }));
+    if (!user || !ok) return res.status(401).json({ error: 'invalid email or password' });
+    userCache.set(user.id, { user: publicUser(user), expires: Date.now() + 60_000 });
     return res.json({ token: signToken(user), user: publicUser(user) });
   });
 
