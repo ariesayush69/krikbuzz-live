@@ -205,6 +205,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     .find((d) => fs.existsSync(path.join(d, 'index.html')));
   if (clientDir) {
     app.use(express.static(clientDir, { maxAge: '1h', index: false }));
+    app.get('/', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
     app.get('/*splat', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
   }
 

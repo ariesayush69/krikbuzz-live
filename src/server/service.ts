@@ -75,6 +75,12 @@ export class MatchService {
     });
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
+    // Commentary source counts survive restarts (seeded from stored lines).
+    const grouped = await this.prisma.ball.groupBy({ by: ['commentarySource'], where: { matchId: MATCH_ID, commentary: { not: null } }, _count: true }).catch(() => []);
+    for (const g of grouped) {
+      if (g.commentarySource === 'llm') this.commentary.stats.llm = g._count;
+      if (g.commentarySource === 'template') this.commentary.stats.template = g._count;
+    }
   }
 
   /** Boot rebuild: current cycle only (indexed), never a full-history scan.
