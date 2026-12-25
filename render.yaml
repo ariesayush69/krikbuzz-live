@@ -1,0 +1,53 @@
+# Krikbuzz Live — Render Free web service (Singapore) + Neon Free Postgres.
+# Free tier note: the service spins down after ~15 min without inbound
+# traffic and cold-starts in ~1 min. Keep it awake during judging with a
+# free external uptime monitor pinging GET /api/health every 5 minutes
+# (see README). This is a free-tier limit vs the spec's never-sleep ideal.
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --include=dev && npm run build:prod
+    startCommand: npm run start:prod
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false # Neon pooled connection string (small pool, e.g. ?sslmode=require&connection_limit=5)
+      - key: DIRECT_URL
+        sync: false # Neon direct connection string (Prisma migrations)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false # set in Render dashboard only, never in git
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: LLM_RPM_LIMIT
+        value: "10"
+      - key: LLM_DAILY_LIMIT
+        value: "450"
+      - key: COMMENTARY_LLM_PER_MIN
+        value: "3"
+      - key: COMMENTARY_LLM_DAILY
+        value: "200"
+      - key: ASK_LLM_PER_MIN
+        value: "5"
+      - key: ASK_LLM_DAILY
+        value: "150"
+      - key: MODERATION_LLM_PER_MIN
+        value: "5"
+      - key: MODERATION_LLM_DAILY
+        value: "100"
+      - key: LLM_429_COOLDOWN_MS
+        value: "60000"
+      - key: REDIS_URL
+        sync: false # optional; empty = in-memory adapter
+      - key: SIMULATOR_INTERVAL_MS
+        value: "2500"

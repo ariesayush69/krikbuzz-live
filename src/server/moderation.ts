@@ -31,12 +31,25 @@ export function isBlockedByList(text: string): boolean {
   const words = normalise(text).split(/[^a-z\u0900-\u097f]+/).filter(Boolean);
   const wordSet = new Set(words.map((w) => w.replace(/(.)\1+/g, '$1')));
   const squashed = squash(text);
+  // Symbol-masked form: f*ck -> f.ck, where '.' wildcards one letter.
+  const masked = normalise(text).replace(/\s+/g, '').replace(/[^a-z\u0900-\u097f]/g, '.');
+  const maskedHit = (bad: string) => {
+    if (bad.length < 4) return false;
+    for (let i = 0; i + bad.length <= masked.length; i++) {
+      let ok = true;
+      for (let j = 0; j < bad.length; j++) {
+        if (masked[i + j] !== '.' && masked[i + j] !== bad[j]) { ok = false; break; }
+      }
+      if (ok && masked.slice(i, i + bad.length).includes('.')) return true;
+    }
+    return false;
+  };
   for (const bad of BLOCKED) {
     const b = bad.replace(/(.)\1+/g, '$1');
     if (bad.length <= 3) {
       // short forms (mc/bc/...) only as whole words, to avoid false positives
       if (wordSet.has(b)) return true;
-    } else if (wordSet.has(b) || squashed.includes(b)) {
+    } else if (wordSet.has(b) || squashed.includes(b) || maskedHit(bad)) {
       return true;
     }
   }
