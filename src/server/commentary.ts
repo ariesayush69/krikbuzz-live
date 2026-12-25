@@ -106,8 +106,8 @@ export interface CommentaryStats { llm: number; template: number; }
 interface PendingBall { ball: BallDTO; card: Scorecard; }
 
 /**
- * Batched background commentary. Never delays the ball broadcast: balls go
- * out first, commentary follows as its own message.
+ * Template commentary rides with every ball immediately (no placeholder);
+ * batched AI lines replace the template for the same ballSeq when they land.
  * - Zero WS clients on the match => template lines only, zero LLM spend.
  * - Otherwise balls batch (up to COMMENTARY_BATCH_SIZE, flush on batch full /
  *   over end / innings end / max wait). One batch request = 1 LLM request.
@@ -120,6 +120,9 @@ export class CommentaryService {
   private pending: PendingBall[] = [];
   private timer: NodeJS.Timeout | null = null;
   private flushing = false;
+  /** Final source per ball this session, so a template->AI upgrade moves
+   *  the count instead of double-counting. */
+  private sourceBySeq = new Map<number, 'llm' | 'template'>();
   hasWatchers: () => boolean = () => false;
 
   constructor(
@@ -128,26 +131,38 @@ export class CommentaryService {
     private broadcast: (msg: unknown) => void,
   ) {}
 
-  enqueue(ball: BallDTO, card: Scorecard) {
-    if (!this.llm || !this.hasWatchers()) {
-      void this.emit(ball, templateCommentary(ball, card), 'template');
-      return;
+  /** Template line is emitted IMMEDIATELY (returned so it rides with the
+   *  ball broadcast — the UI never shows a placeholder). If a watcher is
+   *  connected, the ball also joins the AI batch; a validated AI line later
+   *  replaces the template for the same ballSeq. */
+  enqueue(ball: BallDTO, card: Scorecard): string {
+    const template = templateCommentary(ball, card);
+    this.emit(ball, template, 'template');
+    if (this.llm && this.hasWatchers()) {
+      this.pending.push({ ball, card });
+      const inn = card.innings[ball.innings - 1];
+      const overEnded = ball.legal && inn.legalBalls % 6 === 0;
+      if (this.pending.length >= config.commentaryBatchSize || overEnded || inn.complete || card.matchComplete) {
+        void this.flush();
+      } else if (!this.timer) {
+        this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, config.commentaryBatchMaxWaitMs);
+        this.timer.unref?.();
+      }
     }
-    this.pending.push({ ball, card });
-    const inn = card.innings[ball.innings - 1];
-    const overEnded = ball.legal && inn.legalBalls % 6 === 0;
-    if (this.pending.length >= config.commentaryBatchSize || overEnded || inn.complete || card.matchComplete) {
-      void this.flush();
-    } else if (!this.timer) {
-      this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, config.commentaryBatchMaxWaitMs);
-      this.timer.unref?.();
-    }
+    return template;
   }
 
-  private async emit(ball: BallDTO, text: string, source: 'llm' | 'template') {
-    if (source === 'llm') this.stats.llm += 1; else this.stats.template += 1;
+  private emit(ball: BallDTO, text: string, source: 'llm' | 'template') {
+    const prev = this.sourceBySeq.get(ball.seq);
+    if (prev === source) return;
+    if (prev === 'template' && source === 'llm') { this.stats.template -= 1; this.stats.llm += 1; }
+    else if (!prev) { if (source === 'llm') this.stats.llm += 1; else this.stats.template += 1; }
+    this.sourceBySeq.set(ball.seq, source);
+    if (this.sourceBySeq.size > 4000) {
+      for (const seq of this.sourceBySeq.keys()) { if (seq < ball.seq - 2000) this.sourceBySeq.delete(seq); }
+    }
     console.log(JSON.stringify({ event: 'commentary', ballSeq: ball.seq, source, llmTotal: this.stats.llm, templateTotal: this.stats.template }));
-    await this.save(ball.seq, text, source);
+    void this.save(ball.seq, text, source);
     this.broadcast({ type: 'commentary', matchId: ball.matchId, ballSeq: ball.seq, text, source, stats: { ...this.stats } });
   }
 
@@ -185,12 +200,12 @@ export class CommentaryService {
           } catch { lines = new Map(); }
         }
       }
+      // Only validated AI lines replace the template already shown;
+      // invalid/missing lines leave the template in place (no re-emit).
       for (const { ball, card } of batch) {
         const line = lines.get(ball.seq);
         if (line && validateCommentary(line, ball, card)) {
-          await this.emit(ball, line.trim(), 'llm');
-        } else {
-          await this.emit(ball, templateCommentary(ball, card), 'template');
+          this.emit(ball, line.trim(), 'llm');
         }
       }
     } finally {

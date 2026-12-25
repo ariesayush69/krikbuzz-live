@@ -16,7 +16,7 @@ export function ballToDTO(row: any): BallDTO {
     striker: row.striker, nonStriker: row.nonStriker, bowler: row.bowler,
     batterRuns: row.batterRuns, extras: row.extras, extraType: row.extraType,
     runs: row.runs, wicket: row.wicket, wicketType: row.wicketType,
-    dismissed: row.dismissed, commentary: row.commentary ?? null,
+    dismissed: row.dismissed, commentary: row.commentary ?? null, commentarySource: row.commentarySource ?? null,
     timestamp: (row.timestamp instanceof Date ? row.timestamp : new Date(row.timestamp)).toISOString(),
   };
 }
@@ -62,7 +62,7 @@ export class MatchService {
         // Memory first (stats/UI immediate); DB write is batched/debounced
         // off the ball path — no per-line updateMany.
         const b = this.cycleBalls.find((x) => x.seq === seq);
-        if (b) b.commentary = text;
+        if (b) { b.commentary = text; b.commentarySource = source; }
         this.queueCommentaryPersist(seq, text, source);
       },
       (msg) => { void this.bus.publish(EVENTS_CHANNEL, msg); },
@@ -233,10 +233,10 @@ export class MatchService {
       this.scorecard = deriveScorecard(MATCH_ID, this.cycle, this.cycleBalls, this.lastSeq);
       dto.scorecard = this.scorecard;
       // Publish after save, in seq order (mutex serialises this).
+      dto.commentary = this.commentary.enqueue(dto, this.scorecard);
+      dto.commentarySource = 'template';
       await this.bus.publish(EVENTS_CHANNEL, dto);
       await this.bus.publish(EVENTS_CHANNEL, { type: 'prediction_window', matchId: MATCH_ID, window: this.scorecard.predictionWindow });
-      // Commentary in background — never delays the broadcast.
-      this.commentary.enqueue(dto, this.scorecard);
       await this.scoreIfNeeded(dto);
       return dto;
     });
@@ -265,8 +265,9 @@ export class MatchService {
     this.cycleBalls.push(dto);
     this.scorecard = deriveScorecard(MATCH_ID, this.cycle, this.cycleBalls, this.lastSeq);
     dto.scorecard = this.scorecard;
+    dto.commentary = this.commentary.enqueue(dto, this.scorecard);
+    dto.commentarySource = 'template';
     await this.bus.publish(EVENTS_CHANNEL, dto);
-    this.commentary.enqueue(dto, this.scorecard);
     await this.scoreIfNeeded(dto);
     return dto;
   }

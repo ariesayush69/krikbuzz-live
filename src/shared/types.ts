@@ -18,6 +18,7 @@ export interface BallDTO {
   wicketType: string | null;
   dismissed: string | null;
   commentary: string | null;
+  commentarySource?: string | null;
   timestamp: string;
   scorecard?: Scorecard;
 }

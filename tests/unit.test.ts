@@ -5,8 +5,9 @@ import {
   oversText, pickBowler, randomOutcome, runRate, TEAM_B,
 } from '../src/server/cricket.js';
 import { isBlockedByList } from '../src/server/moderation.js';
-import { templateCommentary, validateCommentary } from '../src/server/commentary.js';
-import { answerIntent, keywordIntent } from '../src/server/ask.js';
+import { CommentaryService, templateCommentary, validateCommentary } from '../src/server/commentary.js';
+import { answerIntent, keywordIntent, mapIntent } from '../src/server/ask.js';
+import { isAbusive } from '../src/server/moderation.js';
 import bcrypt from 'bcryptjs';
 import { hashPassword, verifyPassword } from '../src/server/password.js';
 
@@ -152,6 +153,28 @@ describe('commentary grounding', () => {
     expect(validateCommentary('Rohan Iyer smashes it for four.', b, card)).toBe(false);
     expect(validateCommentary('Six! Arjun Vale launches it.', b, card)).toBe(false); // six not in facts
     expect(validateCommentary('Line one\nLine two', b, card)).toBe(false);
+  });
+
+  it('template emitted immediately, AI line replaces it, stats never double-count', async () => {
+    seq = 300;
+    const b = ball({ batterRuns: 4, runs: 4 });
+    const card = deriveScorecard('demo', 1, [b], seq);
+    const msgs: any[] = []; const saved: any[] = [];
+    const llm = { name: 'fake', complete: async () => JSON.stringify([{ ballSeq: b.seq, line: 'Arjun Vale hits a four, score 4/0.' }]) };
+    const svc = new CommentaryService(llm as any, async (s2, text, source) => { saved.push({ s2, text, source }); }, (m) => msgs.push(m));
+    svc.hasWatchers = () => true;
+    const immediate = svc.enqueue(b, card);
+    // Template is available synchronously and broadcast before any LLM call.
+    expect(immediate).toContain('Arjun Vale');
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ type: 'commentary', ballSeq: b.seq, source: 'template' });
+    expect(svc.stats).toEqual({ llm: 0, template: 1 });
+    await svc.flush();
+    expect(msgs).toHaveLength(2);
+    expect(msgs[1]).toMatchObject({ type: 'commentary', ballSeq: b.seq, source: 'llm', text: 'Arjun Vale hits a four, score 4/0.' });
+    // Upgrade moves the count: still exactly one counted line for this ball.
+    expect(svc.stats).toEqual({ llm: 1, template: 0 });
+    expect(saved.map((x) => x.source)).toEqual(['template', 'llm']);
   });
 });
 

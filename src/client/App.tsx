@@ -75,7 +75,7 @@ export default function App() {
           lastSeq.current = msg.seq;
           setBalls((prev) => [...prev.slice(-79), msg]);
           if (msg.scorecard) setCard(msg.scorecard);
-          if (msg.commentary) setCommentary((p) => ({ ...p, [msg.seq]: { text: msg.commentary, source: 'template' } }));
+          if (msg.commentary) setCommentary((p) => ({ ...p, [msg.seq]: { text: msg.commentary, source: msg.commentarySource ?? 'template' } }));
         } else if (msg.type === 'snapshot') {
           setCard(msg.scorecard);
           setStats(msg.commentaryStats);
@@ -86,7 +86,7 @@ export default function App() {
             for (const b of recent) bySeq.set(b.seq, b);
             return [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-80);
           });
-          for (const b of recent) if (b.commentary) setCommentary((p) => ({ ...p, [b.seq]: { text: b.commentary!, source: 'template' } }));
+          for (const b of recent) if (b.commentary) setCommentary((p) => ({ ...p, [b.seq]: { text: b.commentary!, source: b.commentarySource ?? 'template' } }));
           if (msg.scorecard?.lastSeq > lastSeq.current) lastSeq.current = msg.scorecard.lastSeq;
         } else if (msg.type === 'commentary') {
           setCommentary((p) => ({ ...p, [msg.ballSeq]: { text: msg.text, source: msg.source } }));
@@ -215,7 +215,7 @@ export default function App() {
                     <span aria-hidden className={`tnum flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-bold ${badgeClass(b)}`}>{ballBadge(b)}</span>
                     <div className="min-w-0">
                       <p className="tnum text-xs text-cream/50">Inn {b.innings} · Over {b.over}.{b.ball} · {b.bowler} to {b.striker}</p>
-                      <p className="text-sm">{commentary[b.seq]?.text ?? b.commentary ?? '…'}</p>
+                      <p className="text-sm">{commentary[b.seq]?.text ?? b.commentary ?? ''}</p>
                       {commentary[b.seq] && <p className="text-[11px] uppercase tracking-wide text-cream/40">{commentary[b.seq].source === 'llm' ? 'AI commentary' : 'Template commentary'}</p>}
                     </div>
                   </li>
