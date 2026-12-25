@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { background:#04170f; color:#f7f2e3; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; }
+.pitch-stripes { background: repeating-linear-gradient(90deg, rgba(255,255,255,.035) 0 56px, transparent 56px 112px); }
+.tnum { font-variant-numeric: tabular-nums; }
+:focus-visible { outline:3px solid #f5c542; outline-offset:2px; border-radius:4px; }
+@keyframes ballpop { from { transform:translateY(-6px); opacity:0; } to { transform:none; opacity:1; } }
+.ballpop { animation: ballpop .35s ease both; }
+@keyframes pulse-dot { 0%,100%{opacity:1} 50%{opacity:.35} }
+.live-dot { animation: pulse-dot 1.4s infinite; }
+@media (prefers-reduced-motion: reduce) { .ballpop,.live-dot{animation:none} }
