@@ -44,9 +44,22 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
+  // Slow-request log (path + ms only, never bodies/secrets).
+  app.use((req, res, next) => {
+    const started = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - started;
+      if (ms > 1000) console.warn(JSON.stringify({ event: 'slow_request', method: req.method, path: req.path, status: res.statusCode, ms }));
+    });
+    next();
+  });
 
   // Tiny health endpoint (also the uptime-ping target on free hosting).
   app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }); });
+
+  // 60s in-memory user cache: role still comes from the DB on cache fill,
+  // but authenticated requests no longer query Neon every time.
+  const userCache = new Map<string, { user: { id: string; email: string; name: string; role: string }; expires: number }>();
 
   async function requireAuth(req: Request, res: Response, next: NextFunction) {
     const header = req.headers.authorization ?? '';
@@ -54,8 +67,14 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     if (!token) return res.status(401).json({ error: 'authentication required' });
     try {
       const payload = jwt.verify(token, config.jwtSecret) as { sub: string };
-      // Role is checked on the server from the database, not the token claim.
-      const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { id: true, email: true, name: true, role: true } });
+      // Role is checked on the server from the database, not the token claim
+      // (60s cache; a role change takes effect within a minute).
+      const cached = userCache.get(payload.sub);
+      let user = cached && cached.expires > Date.now() ? cached.user : null;
+      if (!user) {
+        user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { id: true, email: true, name: true, role: true } });
+        if (user) userCache.set(payload.sub, { user, expires: Date.now() + 60_000 });
+      }
       if (!user) return res.status(401).json({ error: 'invalid token' });
       req.user = user;
       next();
@@ -74,7 +93,10 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const parsed = signupSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid input', details: parsed.error.issues.map((i) => i.message) });
     const email = parsed.data.email.toLowerCase();
+    const lookupStarted = Date.now();
     const existing = await prisma.user.findUnique({ where: { email } });
+    const lookupMs = Date.now() - lookupStarted;
+    if (lookupMs > 500) console.warn(JSON.stringify({ event: 'slow_db_query', op: 'signup_lookup', ms: lookupMs }));
     if (existing) return res.status(409).json({ error: 'email already registered' });
     const passwordHash = await hashPassword(parsed.data.password);
     try {
@@ -89,7 +111,10 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   app.post('/api/auth/login', async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid input' });
+    const lookupStarted = Date.now();
     const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
+    const lookupMs = Date.now() - lookupStarted;
+    if (lookupMs > 500) console.warn(JSON.stringify({ event: 'slow_db_query', op: 'login_lookup', ms: lookupMs }));
     if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
       return res.status(401).json({ error: 'invalid email or password' });
     }
@@ -116,6 +141,8 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const sinceRaw = req.query.since;
     const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
     if (!Number.isFinite(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative number' });
+    const fromMemory = service.ballsSince(Math.floor(since));
+    if (fromMemory) return res.json({ balls: fromMemory });
     const rows = await prisma.ball.findMany({
       where: { matchId: MATCH_ID, seq: { gt: Math.floor(since) } },
       orderBy: { seq: 'asc' }, take: 2000,
@@ -148,12 +175,10 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   });
 
   // ---- Chat (M5) ----
-  app.get('/api/matches/:id/chat', async (req, res) => {
+  app.get('/api/matches/:id/chat', (req, res) => {
     if (!matchOr404(req, res)) return;
-    const rows = await prisma.chatMessage.findMany({
-      where: { matchId: MATCH_ID }, orderBy: { createdAt: 'desc' }, take: 50,
-    });
-    return res.json({ messages: rows.reverse().map((m) => ({ id: m.id, userId: m.userId, name: m.userName, text: m.text, createdAt: m.createdAt })) });
+    // In-memory last-50 cache (seeded at boot, appended on post).
+    return res.json({ messages: service.chatCache });
   });
 
   app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
@@ -169,6 +194,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
       data: { matchId: MATCH_ID, userId: req.user!.id, userName: req.user!.name, text: parsed.data.text },
     });
     const payload = { type: 'chat', matchId: MATCH_ID, id: message.id, userId: message.userId, name: message.userName, text: message.text, createdAt: message.createdAt.toISOString() };
+    service.pushChat({ id: payload.id, userId: payload.userId, name: payload.name, text: payload.text, createdAt: payload.createdAt });
     await bus.publish(EVENTS_CHANNEL, payload);
     return res.status(201).json({ message: payload });
   });

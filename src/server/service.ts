@@ -150,14 +150,22 @@ export class MatchService {
     const entries = [...this.commentaryQueue.entries()];
     this.commentaryQueue.clear();
     const params: unknown[] = [];
+    // Postgres uses $n placeholders, SQLite uses ?. Pick by datasource URL.
+    const isPostgres = config.databaseUrl.startsWith('postgres');
+    const ph = (n: number) => (isPostgres ? `$${n}` : '?');
     const textCases: string[] = []; const sourceCases: string[] = []; const seqMarks: string[] = [];
-    for (const [seq, { text, source }] of entries) {
-      params.push(seq, text); textCases.push(`WHEN $${params.length - 1} THEN $${params.length}`);
-      params.push(seq, source); sourceCases.push(`WHEN $${params.length - 1} THEN $${params.length}`);
-      params.push(seq); seqMarks.push(`$${params.length}`);
+    // Params must be pushed in SQL-text order (SQLite ? is positional).
+    for (const [seq, { text }] of entries) {
+      params.push(seq, text); textCases.push(`WHEN ${ph(params.length - 1)} THEN ${ph(params.length)}`);
+    }
+    for (const [seq, { source }] of entries) {
+      params.push(seq, source); sourceCases.push(`WHEN ${ph(params.length - 1)} THEN ${ph(params.length)}`);
+    }
+    for (const [seq] of entries) {
+      params.push(seq); seqMarks.push(ph(params.length));
     }
     params.push(MATCH_ID);
-    const sql = `UPDATE "Ball" SET "commentary" = CASE "seq" ${textCases.join(' ')} END, "commentarySource" = CASE "seq" ${sourceCases.join(' ')} END WHERE "seq" IN (${seqMarks.join(',')}) AND "matchId" = $${params.length}`;
+    const sql = `UPDATE "Ball" SET "commentary" = CASE "seq" ${textCases.join(' ')} END, "commentarySource" = CASE "seq" ${sourceCases.join(' ')} END WHERE "seq" IN (${seqMarks.join(',')}) AND "matchId" = ${ph(params.length)}`;
     await this.prisma.$executeRawUnsafe(sql, ...params).catch((err) => {
       console.warn('[commentary] batch persist failed:', err instanceof Error ? err.message : err);
     });

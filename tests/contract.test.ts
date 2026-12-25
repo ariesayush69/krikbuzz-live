@@ -175,12 +175,13 @@ describe('ask the match (M6)', () => {
   it('every ball has commentary (template fallback, no LLM key)', async () => {
     const balls = await world.prisma.ball.findMany({ orderBy: { seq: 'asc' } });
     expect(balls.length).toBeGreaterThan(5);
-    // commentary is async background; wait briefly then check all filled
+    // commentary is async background: in memory immediately, DB write batched
     for (let i = 0; i < 20; i++) {
-      const missing = await world.prisma.ball.count({ where: { commentary: null } });
-      if (missing === 0) break;
+      if (world.service.cycleBalls.every((b) => b.commentary)) break;
       await new Promise((r) => setTimeout(r, 100));
     }
+    expect(world.service.cycleBalls.every((b) => b.commentary)).toBe(true);
+    await world.service.flushCommentaryPersist();
     expect(await world.prisma.ball.count({ where: { commentary: null } })).toBe(0);
     expect(world.service.commentary.stats.template).toBeGreaterThan(0);
     expect(world.service.commentary.stats.llm).toBe(0);

@@ -8,7 +8,7 @@ interface Client {
   ws: WebSocket;
   matchId: string;
   live: boolean;
-  buffer: any[];
+  buffer: { msg: any; payload: string }[];
   lastSentSeq: number;
   alive: boolean;
 }
@@ -71,16 +71,19 @@ export class Hub {
       const since = Number(sinceRaw);
       const from = Number.isFinite(since) && since >= 0 ? Math.floor(since) : 0;
       client.lastSentSeq = from;
-      // 2. Replay missed balls (indexed seq query, capped for egress).
-      let rows: any[] = [];
-      try {
-        rows = await this.prisma.ball.findMany({
-          where: { matchId, seq: { gt: from } },
-          orderBy: { seq: 'asc' },
-          take: 2000,
-        });
-      } catch {
-        rows = this.service.cycleBalls.filter((b) => b.seq > from);
+      // 2. Replay missed balls: memory when covered, else indexed DB query.
+      const fromMemory = this.service.ballsSince(from);
+      let rows: any[] = fromMemory ?? [];
+      if (!fromMemory) {
+        try {
+          rows = await this.prisma.ball.findMany({
+            where: { matchId, seq: { gt: from } },
+            orderBy: { seq: 'asc' },
+            take: 2000,
+          });
+        } catch {
+          rows = this.service.cycleBalls.filter((b) => b.seq > from);
+        }
       }
       for (const row of rows) {
         const dto = row.type === 'ball' ? row : ballToDTO(row);
@@ -98,30 +101,37 @@ export class Hub {
     const buffered = client.buffer;
     client.buffer = [];
     client.live = true;
-    for (const msg of buffered) this.deliver(client, msg);
+    for (const { msg, payload } of buffered) this.deliver(client, msg, payload);
   }
 
   private send(client: Client, msg: unknown) {
-    if (client.ws.readyState !== WebSocket.OPEN) return;
-    if (client.ws.bufferedAmount > 1_000_000) { client.ws.terminate(); this.clients.delete(client); return; }
-    client.ws.send(JSON.stringify(msg));
+    this.sendRaw(client, JSON.stringify(msg));
   }
 
-  private deliver(client: Client, msg: any) {
+  private sendRaw(client: Client, payload: string) {
+    if (client.ws.readyState !== WebSocket.OPEN) return;
+    if (client.ws.bufferedAmount > 1_000_000) { client.ws.terminate(); this.clients.delete(client); return; }
+    client.ws.send(payload);
+  }
+
+  private deliver(client: Client, msg: any, payload: string) {
     if (msg?.type === 'ball') {
       if (typeof msg.seq === 'number') {
         if (msg.seq <= client.lastSentSeq) return; // duplicate, drop
         client.lastSentSeq = msg.seq;
       }
     }
-    this.send(client, msg);
+    this.sendRaw(client, payload);
   }
 
   broadcast(msg: any) {
+    // Stringify ONCE per message, send the same string to every client
+    // (was one stringify of the full scorecard DTO per client).
+    const payload = JSON.stringify(msg);
     for (const client of this.clients) {
       if (msg?.matchId && msg.matchId !== client.matchId) continue;
-      if (!client.live) { client.buffer.push(msg); continue; }
-      this.deliver(client, msg);
+      if (!client.live) { client.buffer.push({ msg, payload }); continue; }
+      this.deliver(client, msg, payload);
     }
   }
 
