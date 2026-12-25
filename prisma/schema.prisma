@@ -1,0 +1,93 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  role         String       @default("fan")
+  createdAt    DateTime     @default(now())
+  predictions  Prediction[]
+  chatMessages ChatMessage[]
+}
+
+model Match {
+  id            String       @id
+  teamA         String
+  teamB         String
+  status        String       @default("live")
+  currentCycle  Int          @default(1)
+  lockOwner     String?
+  lockExpiresAt DateTime?
+  createdAt     DateTime     @default(now())
+  balls         Ball[]
+  predictions   Prediction[]
+  chatMessages  ChatMessage[]
+}
+
+model Ball {
+  id               String    @id @default(cuid())
+  matchId          String
+  match            Match     @relation(fields: [matchId], references: [id])
+  seq              Int
+  cycle            Int
+  innings          Int
+  over             Int
+  ball             Int
+  legal            Boolean
+  striker          String
+  nonStriker       String
+  bowler           String
+  batterRuns       Int       @default(0)
+  extras           Int       @default(0)
+  extraType        String?
+  runs             Int
+  wicket           Boolean   @default(false)
+  wicketType       String?
+  dismissed        String?
+  commentary       String?
+  commentarySource String?
+  timestamp        DateTime  @default(now())
+
+  @@unique([matchId, seq])
+  @@index([matchId, cycle, innings, over])
+}
+
+model Prediction {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  matchId   String
+  match     Match    @relation(fields: [matchId], references: [id])
+  cycle     Int
+  innings   Int
+  over      Int
+  bucket    String
+  points    Int?
+  scored    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, matchId, cycle, innings, over])
+  @@index([matchId, scored])
+}
+
+model ChatMessage {
+  id        String   @id @default(cuid())
+  matchId   String
+  match     Match    @relation(fields: [matchId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  userName  String
+  text      String
+  createdAt DateTime @default(now())
+
+  @@index([matchId, createdAt])
+}
