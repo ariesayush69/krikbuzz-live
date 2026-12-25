@@ -1,5 +1,4 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
-import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import path from 'node:path';
@@ -12,6 +11,7 @@ import { MATCH_ID, MatchService, ballToDTO } from './service.js';
 import { isAbusive } from './moderation.js';
 import { answerIntent, mapIntent } from './ask.js';
 import { llmStats, type LlmProvider } from './llm.js';
+import { hashPassword, verifyPassword } from './password.js';
 
 declare global {
   namespace Express { interface Request { user?: { id: string; email: string; name: string; role: string }; } }
@@ -76,7 +76,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const email = parsed.data.email.toLowerCase();
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) return res.status(409).json({ error: 'email already registered' });
-    const passwordHash = await bcrypt.hash(parsed.data.password, 10);
+    const passwordHash = await hashPassword(parsed.data.password);
     try {
       const user = await prisma.user.create({ data: { email, name: parsed.data.name, passwordHash, role: 'fan' } });
       return res.status(201).json({ token: signToken(user), user: publicUser(user) });
@@ -90,7 +90,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'invalid input' });
     const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
-    if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+    if (!user || !(await verifyPassword(parsed.data.password, user.passwordHash))) {
       return res.status(401).json({ error: 'invalid email or password' });
     }
     return res.json({ token: signToken(user), user: publicUser(user) });

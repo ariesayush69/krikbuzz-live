@@ -1,10 +1,10 @@
 import type { PrismaClient } from '@prisma/client';
-import bcrypt from 'bcryptjs';
 import type { BallDTO, Scorecard } from '../shared/types.js';
 import { TEAM_A, TEAM_B, bucketPoints, deriveScorecard, nextBallContext, randomOutcome, type Bucket } from './cricket.js';
 import { config } from './config.js';
 import { EVENTS_CHANNEL, type Bus } from './bus.js';
 import { CommentaryService } from './commentary.js';
+import { hashPassword } from './password.js';
 import { llmStats, type LlmProvider } from './llm.js';
 
 export const MATCH_ID = 'demo';
@@ -66,13 +66,17 @@ export class MatchService {
       update: {},
       create: { id: MATCH_ID, teamA: TEAM_A, teamB: TEAM_B, currentCycle: 1 },
     });
-    // Seed admin from env (idempotent).
-    const hash = await bcrypt.hash(config.adminPassword, 10);
-    await this.prisma.user.upsert({
-      where: { email: config.adminEmail.toLowerCase() },
-      update: { role: 'admin' },
-      create: { email: config.adminEmail.toLowerCase(), name: config.adminName, passwordHash: hash, role: 'admin' },
-    });
+    // Seed admin from env (idempotent). Hash only when creating — never on
+    // every boot (hashing is the most expensive thing on 0.1 CPU).
+    const adminEmail = config.adminEmail.toLowerCase();
+    const existingAdmin = await this.prisma.user.findUnique({ where: { email: adminEmail }, select: { id: true, role: true } });
+    if (!existingAdmin) {
+      await this.prisma.user.create({
+        data: { email: adminEmail, name: config.adminName, passwordHash: await hashPassword(config.adminPassword), role: 'admin' },
+      });
+    } else if (existingAdmin.role !== 'admin') {
+      await this.prisma.user.update({ where: { email: adminEmail }, data: { role: 'admin' } });
+    }
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
     // Commentary source counts survive restarts (seeded from stored lines).

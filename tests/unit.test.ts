@@ -7,6 +7,8 @@ import {
 import { isBlockedByList } from '../src/server/moderation.js';
 import { templateCommentary, validateCommentary } from '../src/server/commentary.js';
 import { answerIntent, keywordIntent } from '../src/server/ask.js';
+import bcrypt from 'bcryptjs';
+import { hashPassword, verifyPassword } from '../src/server/password.js';
 
 let seq = 0;
 function ball(partial: Partial<BallDTO>): BallDTO {
@@ -170,5 +172,25 @@ describe('ask intents', () => {
     expect(answerIntent('score', undefined, card, balls)).toContain('6/0');
     expect(answerIntent('refuse', undefined, card, balls)).toContain("match's live data");
     expect(answerIntent('batter_stats', 'Arjun Vale', card, balls)).toContain('6 runs');
+  });
+});
+
+
+describe('password hashing (scrypt + legacy bcrypt)', () => {
+  it('hashes with self-describing scrypt format and verifies', async () => {
+    const hash = await hashPassword('testpass123');
+    expect(hash.startsWith('scrypt$8192$8$1$')).toBe(true);
+    expect(await verifyPassword('testpass123', hash)).toBe(true);
+    expect(await verifyPassword('wrong-password', hash)).toBe(false);
+  });
+  it('still verifies legacy bcrypt hashes (existing live users)', async () => {
+    const legacy = await bcrypt.hash('testpass123', 4);
+    expect(legacy.startsWith('$2')).toBe(true);
+    expect(await verifyPassword('testpass123', legacy)).toBe(true);
+    expect(await verifyPassword('wrong-password', legacy)).toBe(false);
+  });
+  it('rejects malformed stored hashes', async () => {
+    expect(await verifyPassword('x', 'not-a-hash')).toBe(false);
+    expect(await verifyPassword('x', 'scrypt$bad')).toBe(false);
   });
 });
