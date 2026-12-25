@@ -45,6 +45,13 @@ export class MatchService {
   scorecard: Scorecard | null = null;
   leaderboardCache: LeaderboardEntry[] = [];
   commentary: CommentaryService;
+  /** Unscored predictions, tracked in memory: zero pending = zero scoring
+   *  queries per ball (was a findMany on every ball). */
+  pendingPredictions = 0;
+  /** Last-50 chat cache, seeded at boot; GET chat never queries the DB. */
+  chatCache: { id: string; userId: string; name: string; text: string; createdAt: string }[] = [];
+  private commentaryQueue = new Map<number, { text: string; source: string }>();
+  private commentaryFlushTimer: NodeJS.Timeout | null = null;
   private lastBallAt = 0;
   private persistedCycle = 1;
 
@@ -52,9 +59,11 @@ export class MatchService {
     this.commentary = new CommentaryService(
       llm,
       async (seq, text, source) => {
-        await this.prisma.ball.updateMany({ where: { matchId: MATCH_ID, seq }, data: { commentary: text, commentarySource: source } }).catch(() => undefined);
+        // Memory first (stats/UI immediate); DB write is batched/debounced
+        // off the ball path — no per-line updateMany.
         const b = this.cycleBalls.find((x) => x.seq === seq);
         if (b) b.commentary = text;
+        this.queueCommentaryPersist(seq, text, source);
       },
       (msg) => { void this.bus.publish(EVENTS_CHANNEL, msg); },
     );
@@ -79,6 +88,13 @@ export class MatchService {
     }
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
+    this.pendingPredictions = await this.prisma.prediction.count({ where: { matchId: MATCH_ID, scored: false } }).catch(() => 0);
+    const chatRows = await this.prisma.chatMessage.findMany({
+      where: { matchId: MATCH_ID }, orderBy: { createdAt: 'desc' }, take: 50,
+    }).catch(() => []);
+    this.chatCache = chatRows.reverse().map((m) => ({ id: m.id, userId: m.userId, name: m.userName, text: m.text, createdAt: m.createdAt.toISOString() }));
+    // Catch up any overs that completed while the server was down.
+    if (this.pendingPredictions > 0) await this.scoreCompletedOvers();
     // Commentary source counts survive restarts (seeded from stored lines).
     const grouped = await this.prisma.ball.groupBy({ by: ['commentarySource'], where: { matchId: MATCH_ID, commentary: { not: null } }, _count: true }).catch(() => []);
     for (const g of grouped) {
@@ -102,6 +118,49 @@ export class MatchService {
     this.persistedCycle = this.cycle;
     this.cycleBalls = rows.map(ballToDTO);
     this.scorecard = deriveScorecard(MATCH_ID, this.cycle, this.cycleBalls, this.lastSeq);
+  }
+
+  /** Balls after `since` from memory when the range is covered by the
+   *  current cycle; null means the caller must query the DB (older seqs). */
+  ballsSince(since: number): BallDTO[] | null {
+    if (since >= this.lastSeq) return [];
+    const first = this.cycleBalls[0];
+    if (!first || since < first.seq - 1) return null;
+    return this.cycleBalls.filter((b) => b.seq > since).slice(0, 2000);
+  }
+
+  pushChat(msg: { id: string; userId: string; name: string; text: string; createdAt: string }) {
+    this.chatCache.push(msg);
+    if (this.chatCache.length > 50) this.chatCache.splice(0, this.chatCache.length - 50);
+  }
+
+  private queueCommentaryPersist(seq: number, text: string, source: string) {
+    this.commentaryQueue.set(seq, { text, source });
+    if (this.commentaryQueue.size >= 10) { void this.flushCommentaryPersist(); return; }
+    if (!this.commentaryFlushTimer) {
+      this.commentaryFlushTimer = setTimeout(() => { this.commentaryFlushTimer = null; void this.flushCommentaryPersist(); }, 5000);
+      this.commentaryFlushTimer.unref?.();
+    }
+  }
+
+  /** One raw UPDATE for the whole batch (Postgres + SQLite CASE syntax). */
+  async flushCommentaryPersist() {
+    if (this.commentaryFlushTimer) { clearTimeout(this.commentaryFlushTimer); this.commentaryFlushTimer = null; }
+    if (!this.commentaryQueue.size) return;
+    const entries = [...this.commentaryQueue.entries()];
+    this.commentaryQueue.clear();
+    const params: unknown[] = [];
+    const textCases: string[] = []; const sourceCases: string[] = []; const seqMarks: string[] = [];
+    for (const [seq, { text, source }] of entries) {
+      params.push(seq, text); textCases.push(`WHEN $${params.length - 1} THEN $${params.length}`);
+      params.push(seq, source); sourceCases.push(`WHEN $${params.length - 1} THEN $${params.length}`);
+      params.push(seq); seqMarks.push(`$${params.length}`);
+    }
+    params.push(MATCH_ID);
+    const sql = `UPDATE "Ball" SET "commentary" = CASE "seq" ${textCases.join(' ')} END, "commentarySource" = CASE "seq" ${sourceCases.join(' ')} END WHERE "seq" IN (${seqMarks.join(',')}) AND "matchId" = $${params.length}`;
+    await this.prisma.$executeRawUnsafe(sql, ...params).catch((err) => {
+      console.warn('[commentary] batch persist failed:', err instanceof Error ? err.message : err);
+    });
   }
 
   snapshot() {
@@ -134,6 +193,7 @@ export class MatchService {
       };
       let row: any = null;
       let lastErr: unknown = null;
+      const insertStarted = Date.now();
       for (let attempt = 0; attempt < 4 && !row; attempt++) {
         try {
           row = await this.prisma.ball.create({ data });
@@ -151,6 +211,8 @@ export class MatchService {
         }
       }
       if (!row) throw lastErr instanceof Error ? lastErr : new Error('ball insert failed');
+      const insertMs = Date.now() - insertStarted;
+      if (insertMs > 500) console.warn(JSON.stringify({ event: 'slow_ball_insert', seq, ms: insertMs }));
 
       const now = Date.now();
       if (this.lastBallAt && now - this.lastBallAt > 3000) {
@@ -167,7 +229,7 @@ export class MatchService {
       await this.bus.publish(EVENTS_CHANNEL, { type: 'prediction_window', matchId: MATCH_ID, window: this.scorecard.predictionWindow });
       // Commentary in background — never delays the broadcast.
       this.commentary.enqueue(dto, this.scorecard);
-      await this.scoreCompletedOvers();
+      await this.scoreIfNeeded(dto);
       return dto;
     });
   }
@@ -197,14 +259,23 @@ export class MatchService {
     dto.scorecard = this.scorecard;
     await this.bus.publish(EVENTS_CHANNEL, dto);
     this.commentary.enqueue(dto, this.scorecard);
-    await this.scoreCompletedOvers();
+    await this.scoreIfNeeded(dto);
     return dto;
+  }
+
+  /** Only touch the DB for scoring when predictions are actually pending
+   *  AND this ball completed an over or ended an innings/match. */
+  private async scoreIfNeeded(dto: BallDTO) {
+    if (this.pendingPredictions <= 0 || !this.scorecard) return;
+    const overComplete = dto.legal && dto.ball >= 6;
+    const inningsEnded = (this.scorecard.innings[dto.innings - 1]?.complete ?? false) || this.scorecard.matchComplete;
+    if (overComplete || inningsEnded) await this.scoreCompletedOvers();
   }
 
   /** Score predictions for overs that are complete, or whose innings ended
    *  early. Idempotent: only unscored rows are touched. */
   async scoreCompletedOvers() {
-    if (!this.scorecard) return;
+    if (!this.scorecard || this.pendingPredictions <= 0) return;
     const pending = await this.prisma.prediction.findMany({
       where: { matchId: MATCH_ID, scored: false },
       take: 500,
@@ -240,7 +311,7 @@ export class MatchService {
         where: { id: p.id, scored: false },
         data: { points, scored: true },
       });
-      if (updated.count > 0) changed = true;
+      if (updated.count > 0) { changed = true; this.pendingPredictions = Math.max(0, this.pendingPredictions - updated.count); }
     }
     if (changed) {
       await this.refreshLeaderboard();
@@ -280,6 +351,7 @@ export class MatchService {
         const prediction = await this.prisma.prediction.create({
           data: { userId, matchId: MATCH_ID, cycle: window.cycle, innings, over, bucket },
         });
+        this.pendingPredictions += 1;
         return { ok: true as const, prediction };
       } catch (err: any) {
         if (err?.code === 'P2002') return { ok: false as const, status: 409, error: 'You already predicted this over.' };
@@ -301,6 +373,8 @@ export class MatchService {
       } catch (err) {
         console.error('[simulator] tick failed, will retry:', err instanceof Error ? err.message : err);
       }
+      const tickMs = Date.now() - started;
+      if (tickMs > 500) console.warn(JSON.stringify({ event: 'slow_simulator_tick', ms: tickMs, seq: this.lastSeq }));
       const base = config.simulatorIntervalMs; const interval = base < 1000 ? base : base - 500 + Math.random() * 500; // 2.0-2.5s at default 2500
       const wait = Math.max(50, interval - (Date.now() - started));
       setTimeout(tick, wait);
