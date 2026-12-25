@@ -1,0 +1,218 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { z } from 'zod';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import type { PrismaClient } from '@prisma/client';
+import { config } from './config.js';
+import { EVENTS_CHANNEL, type Bus } from './bus.js';
+import { MATCH_ID, MatchService, ballToDTO } from './service.js';
+import { isAbusive } from './moderation.js';
+import { answerIntent, mapIntent } from './ask.js';
+import { llmStats, type LlmProvider } from './llm.js';
+
+declare global {
+  namespace Express { interface Request { user?: { id: string; email: string; name: string; role: string }; } }
+}
+
+const signupSchema = z.object({
+  email: z.string().email().max(200),
+  password: z.string().min(6).max(200),
+  name: z.string().trim().min(1).max(80),
+  // role is deliberately ignored: signup always creates a fan.
+}).passthrough();
+const loginSchema = z.object({ email: z.string().email(), password: z.string().min(1) });
+const predictionSchema = z.object({
+  innings: z.number().int().min(1).max(2),
+  over: z.number().int().min(1).max(20),
+  bucket: z.enum(['0-5', '6-10', '11+']),
+});
+const chatSchema = z.object({ text: z.string().trim().min(1).max(500) });
+const askSchema = z.object({ question: z.string().trim().min(1).max(500) });
+const simulateSchema = z.object({ count: z.number().int().min(1).max(50).optional() }).passthrough();
+
+function publicUser(u: { id: string; email: string; name: string; role: string }) {
+  return { id: u.id, email: u.email, name: u.name, role: u.role };
+}
+function signToken(u: { id: string; email: string; role: string }) {
+  return jwt.sign({ sub: u.id, email: u.email, role: u.role }, config.jwtSecret, { expiresIn: config.jwtExpiresIn as any });
+}
+
+export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService, llm: LlmProvider | null) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '64kb' }));
+
+  // Tiny health endpoint (also the uptime-ping target on free hosting).
+  app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }); });
+
+  async function requireAuth(req: Request, res: Response, next: NextFunction) {
+    const header = req.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!token) return res.status(401).json({ error: 'authentication required' });
+    try {
+      const payload = jwt.verify(token, config.jwtSecret) as { sub: string };
+      // Role is checked on the server from the database, not the token claim.
+      const user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { id: true, email: true, name: true, role: true } });
+      if (!user) return res.status(401).json({ error: 'invalid token' });
+      req.user = user;
+      next();
+    } catch {
+      return res.status(401).json({ error: 'invalid or expired token' });
+    }
+  }
+
+  function matchOr404(req: Request, res: Response): boolean {
+    if (req.params.id !== MATCH_ID) { res.status(404).json({ error: 'unknown match' }); return false; }
+    return true;
+  }
+
+  // ---- Auth (M1) ----
+  app.post('/api/auth/signup', async (req, res) => {
+    const parsed = signupSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input', details: parsed.error.issues.map((i) => i.message) });
+    const email = parsed.data.email.toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email } });
+    if (existing) return res.status(409).json({ error: 'email already registered' });
+    const passwordHash = await bcrypt.hash(parsed.data.password, 10);
+    try {
+      const user = await prisma.user.create({ data: { email, name: parsed.data.name, passwordHash, role: 'fan' } });
+      return res.status(201).json({ token: signToken(user), user: publicUser(user) });
+    } catch (err: any) {
+      if (err?.code === 'P2002') return res.status(409).json({ error: 'email already registered' });
+      throw err;
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const parsed = loginSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input' });
+    const user = await prisma.user.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
+    if (!user || !(await bcrypt.compare(parsed.data.password, user.passwordHash))) {
+      return res.status(401).json({ error: 'invalid email or password' });
+    }
+    return res.json({ token: signToken(user), user: publicUser(user) });
+  });
+
+  app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: publicUser(req.user!) }));
+
+  // ---- Matches & balls (M2) ----
+  app.get('/api/matches', (_req, res) => {
+    const card = service.scorecard;
+    res.json({
+      matches: [{
+        id: MATCH_ID, teamA: card?.teamA, teamB: card?.teamB, status: 'live',
+        cycle: service.cycle, lastSeq: service.lastSeq,
+        scorecard: card, predictionWindow: card?.predictionWindow,
+        commentaryStats: service.commentary.stats, llmStats: { ...llmStats },
+      }],
+    });
+  });
+
+  app.get('/api/matches/:id/balls', async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const sinceRaw = req.query.since;
+    const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
+    if (!Number.isFinite(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative number' });
+    const rows = await prisma.ball.findMany({
+      where: { matchId: MATCH_ID, seq: { gt: Math.floor(since) } },
+      orderBy: { seq: 'asc' }, take: 2000,
+    });
+    return res.json({ balls: rows.map(ballToDTO) });
+  });
+
+  // ---- Predictions & leaderboard (M4) ----
+  app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const parsed = predictionSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input: innings (1-2), over (1-20), bucket 0-5 | 6-10 | 11+' });
+    const result = await service.createPrediction(req.user!.id, parsed.data.innings, parsed.data.over, parsed.data.bucket);
+    if (!result.ok) return res.status(result.status).json({ error: result.error });
+    return res.status(201).json({ prediction: result.prediction, window: service.scorecard?.predictionWindow });
+  });
+
+  app.get('/api/matches/:id/leaderboard', (req, res) => {
+    if (!matchOr404(req, res)) return;
+    return res.json({ leaderboard: service.leaderboardCache.slice(0, 100) });
+  });
+
+  app.get('/api/matches/:id/predictions/me', requireAuth, async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const predictions = await prisma.prediction.findMany({
+      where: { matchId: MATCH_ID, userId: req.user!.id },
+      orderBy: { createdAt: 'desc' }, take: 50,
+    });
+    return res.json({ predictions });
+  });
+
+  // ---- Chat (M5) ----
+  app.get('/api/matches/:id/chat', async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const rows = await prisma.chatMessage.findMany({
+      where: { matchId: MATCH_ID }, orderBy: { createdAt: 'desc' }, take: 50,
+    });
+    return res.json({ messages: rows.reverse().map((m) => ({ id: m.id, userId: m.userId, name: m.userName, text: m.text, createdAt: m.createdAt })) });
+  });
+
+  app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const parsed = chatSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input: text required (max 500 chars)' });
+    const allowed = await bus.rateLimit(`chat:${req.user!.id}`, 5, 10000);
+    if (!allowed) return res.status(429).json({ error: 'rate limit: max 5 messages per 10 seconds' });
+    if (await isAbusive(parsed.data.text, llm)) {
+      return res.status(422).json({ error: 'message blocked by moderation' });
+    }
+    const message = await prisma.chatMessage.create({
+      data: { matchId: MATCH_ID, userId: req.user!.id, userName: req.user!.name, text: parsed.data.text },
+    });
+    const payload = { type: 'chat', matchId: MATCH_ID, id: message.id, userId: message.userId, name: message.userName, text: message.text, createdAt: message.createdAt.toISOString() };
+    await bus.publish(EVENTS_CHANNEL, payload);
+    return res.status(201).json({ message: payload });
+  });
+
+  // ---- Ask the match (M6) ----
+  app.post('/api/matches/:id/ask', async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    const parsed = askSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input: question required' });
+    const key = `ask:${req.ip ?? 'unknown'}`;
+    if (!(await bus.rateLimit(key, 20, 60000))) return res.status(429).json({ error: 'rate limit: too many questions, wait a minute' });
+    const { intent, player } = await mapIntent(parsed.data.question, llm);
+    const answer = answerIntent(intent, player, service.scorecard!, service.cycleBalls);
+    return res.json({ answer, intent });
+  });
+
+  // ---- Simulate (admin only) ----
+  app.post('/api/matches/:id/simulate', requireAuth, async (req, res) => {
+    if (!matchOr404(req, res)) return;
+    if (req.user!.role !== 'admin') return res.status(403).json({ error: 'admin only' });
+    const parsed = simulateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return res.status(400).json({ error: 'invalid input: count 1-50' });
+    const count = parsed.data.count ?? 1;
+    const balls = [];
+    for (let i = 0; i < count; i++) balls.push(await service.advanceBall());
+    return res.json({ balls, scorecard: service.scorecard });
+  });
+
+  app.use('/api', (_req, res) => res.status(404).json({ error: 'not found' }));
+
+  // ---- Built frontend (one service, one origin) ----
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const clientDir = [path.join(here, '../client'), path.join(process.cwd(), 'dist/client')]
+    .find((d) => fs.existsSync(path.join(d, 'index.html')));
+  if (clientDir) {
+    app.use(express.static(clientDir, { maxAge: '1h', index: false }));
+    app.get('/*splat', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
+  }
+
+  // Error handler: never leak internals.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[api] error:', err instanceof Error ? err.message : err);
+    if (!res.headersSent) res.status(500).json({ error: 'internal error' });
+  });
+
+  return app;
+}
