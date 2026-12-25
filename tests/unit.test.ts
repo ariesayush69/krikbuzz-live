@@ -217,3 +217,35 @@ describe('password hashing (scrypt + legacy bcrypt)', () => {
     expect(await verifyPassword('x', 'scrypt$bad')).toBe(false);
   });
 });
+describe('moderation timeout + ask keyword-first', () => {
+  it('blocklist abuse is blocked instantly without calling the LLM', async () => {
+    let calls = 0;
+    const llm = { name: 'fake', complete: async () => { calls += 1; return '{"abusive":false}'; } };
+    expect(await isAbusive('you are a chutiya', llm as any)).toBe(true);
+    expect(calls).toBe(0);
+  });
+  it('clean message uses 800ms LLM timeout and falls back to blocklist verdict', async () => {
+    let seenTimeout = 0;
+    const slowLlm = { name: 'fake', complete: async (_s: string, _u: string, timeoutMs?: number) => { seenTimeout = timeoutMs ?? 0; return null; } }; // timeout/failure
+    expect(await isAbusive('great shot, come on Strikers', slowLlm as any)).toBe(false);
+    expect(seenTimeout).toBe(800);
+    const flagLlm = { name: 'fake', complete: async () => '{"abusive":true}' };
+    expect(await isAbusive('some sneaky abuse the list misses', flagLlm as any)).toBe(true);
+  });
+  it('ask: obvious intent answered by keywords with zero LLM calls', async () => {
+    let calls = 0;
+    const llm = { name: 'fake', complete: async () => { calls += 1; return '{"intent":"refuse"}'; } };
+    expect((await mapIntent('what is the current score?', llm as any)).intent).toBe('score');
+    expect((await mapIntent('who is the top scorer?', llm as any)).intent).toBe('top_scorer');
+    expect(calls).toBe(0);
+    // Refusals preserved, still no LLM.
+    expect((await mapIntent('who will win tomorrow?', llm as any)).intent).toBe('refuse');
+    expect(calls).toBe(0);
+  });
+  it('ask: keyword miss may use LLM, failure refuses', async () => {
+    const llm = { name: 'fake', complete: async () => '{"intent":"boundaries"}' };
+    expect((await mapIntent('how is the rope being peppered?', llm as any)).intent).toBe('boundaries');
+    const down = { name: 'fake', complete: async () => null };
+    expect((await mapIntent('how is the rope being peppered?', down as any)).intent).toBe('refuse');
+  });
+});

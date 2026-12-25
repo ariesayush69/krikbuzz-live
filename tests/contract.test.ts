@@ -113,6 +113,18 @@ describe('predictions + leaderboard (M4)', () => {
     expect((await request(world.app).post('/api/matches/demo/predictions')
       .send({ innings: win.innings, over: win.over, bucket: '0-5' })).status).toBe(401);
   });
+
+  it('concurrent duplicate predictions: exactly one reservation wins', async () => {
+    const signup = await request(world.app).post('/api/auth/signup')
+      .send({ email: 'racer@test.local', password: 'secret123', name: 'Racer' });
+    const token = signup.body.token;
+    const win = world.service.scorecard!.predictionWindow;
+    const send = () => request(world.app).post('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ innings: win.innings, over: win.over, bucket: '11+' });
+    const results = await Promise.all([send(), send(), send()]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409, 409]);
+  });
   it('scoring is idempotent and leaderboard updates', async () => {
     // bowl until the predicted over completes (max ~30 balls)
     for (let i = 0; i < 40; i++) {
