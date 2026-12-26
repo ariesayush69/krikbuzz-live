@@ -10,7 +10,7 @@ Express app ── Hub (WS clients, replay buffer, heartbeat)
   │     ├─ simulator loop (2.0–2.5 s, lock holder only) ──► ball insert ──► publish
   │     ├─ prediction window + scoring (same mutex as ball recording)
   │     └─ CommentaryService (batched, budgeted, background queue)
-  ├─ Auth (argon2id m=19MiB,t=2,p=1 + JWT, role from DB with 60s cache)
+  ├─ Auth (argon2id m=19MiB,t=2,p=1 async max-2 + JWT, in-memory user index)
   ├─ Chat (rate limit + blocklist/LLM moderation before broadcast)
   └─ Ask (LLM/keyword intent → code-built answer from match data)
   │
@@ -104,3 +104,40 @@ the event loop; ~137ms on a full local core). Fixes:
   (DB only for older seqs / at boot). Auth user lookup is cached 60s.
 - **Logs**: slow requests (>1s), slow ball inserts and slow simulator ticks
   (>500ms) are logged with path/seq + ms for diagnosis.
+
+## Memory indexes, pool and free-tier limits (current)
+
+- **User index**: all users are loaded into memory at boot (`user_index_loaded`
+  log with size); login and `requireAuth` read the index with zero DB queries.
+  A login miss returns 401 with no DB query **only** when the index is
+  provably loaded; otherwise it falls back to a bounded DB lookup, so a
+  DB-existing user is never wrongly rejected. Signup is one insert (unique
+  constraint → 409). Prediction creation reserves under the ball mutex and
+  inserts in the background. These indexes are per-instance — correct for
+  the single free instance; multi-instance would need DB/Redis recounts.
+- **Connection pool**: Neon pooled URL with `pgbouncer=true&connection_limit=5
+  &pool_timeout=10&connect_timeout=10`; direct URL only for migrations.
+  `PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1` avoids migrate advisory-lock stalls
+  on back-to-back deploys. DB calls on request paths are single bounded
+  attempts (no retry stacking); `GET /api/admin/db-health` (admin only)
+  reports SELECT 1/user timings, `pg_stat_activity` states, ungranted locks,
+  simulator/commentary timings and event-loop lag for diagnosis.
+- **Commentary batching**: template line rides with the ball immediately;
+  balls batch to a full 6 (or innings/match end; 45 s long-stop) and one
+  Gemini request returns per-ball lines (700 output tokens — 200 truncated
+  the 6-line JSON). Lines are validated against that ball's facts or the
+  template stands. Zero watchers = zero LLM spend. Caps: commentary
+  3/min + 200/day, ask 5/min + 150/day, moderation 5/min + 100/day, global
+  10/min + 450/day with ask/moderation reserve; 429 → 60 s cooldown +
+  template/keyword/blocklist fallback. Diag counters (batches, received/
+  validated/rejected/missing lines, parse failures) are logged per batch.
+- **Free-tier limits**: Render Free (Singapore, 0.1 CPU, sleeps after
+  ~15 min idle — mitigated by a 5-minute UptimeRobot ping on `/api/health`),
+  Neon Free (Singapore, 0.25 CU fixed, scale-to-zero after 5 min idle —
+  ball writes every ~2.5 s keep it awake while the app is up), Gemini free
+  tier budgeted as above. Broadcast/snapshots serve from memory; the DB
+  sees ~1 query per ball plus capped replay/auth/prediction/chat work, so
+  egress stays small.
+- **PWA**: manifest + generated icons + service worker (shell precache,
+  cache-first hashed assets, network-first `/api/matches` snapshot with
+  `x-kb-cached-at`, POSTs/other API never cached, `sw.js` no-cache).

@@ -67,3 +67,30 @@ frontend; (4) shard matches across instances by `matchId` when there is more
 than one match. The scorecard derivation and prediction locking stay correct
 because they depend on the stored ball sequence and DB constraints, not on
 which instance serves a fan.
+
+## 4. What happens when a fan goes offline? (PWA)
+
+The app is installable and keeps working without a network for the one thing
+that matters most: the score. The service worker caches the app shell and
+the last scorecard snapshot (`GET /api/matches`, network-first). Offline,
+the app opens from cache and shows that scorecard with an honest
+"Offline — last updated HH:MM:SS" label — it never pretends to be live.
+Anything that changes state (login, predictions, chat, ask) is never cached
+and simply needs a connection; when the fan reconnects, the WebSocket
+resumes from their last `seq` and replays exactly the balls they missed
+(section 1).
+
+## 5. Numbers we actually measured live (2026-12-26)
+
+- 50 WebSocket clients for 120 s against the live URL: all 50 connected,
+  **0 missed balls**, p95 ball latency under 400 ms (max 357 ms).
+- Signup 407 ms, login 379 ms, a pre-restart user's login 833 ms — with
+  Argon2id at the OWASP minimum (19 MiB, 2 iterations), hashed asynchronously
+  so ball broadcast is never blocked; during the load test, concurrent
+  signup/login stayed between 425 ms and 1312 ms.
+- Reconnect replay (ordered, no duplicates), duplicate/locked prediction
+  409s, adjacent-bucket 3 points, chat 6th-message-in-10 s 429, and
+  wide/no-ball not counting as legal balls were each exercised on the live
+  URL and passed.
+- AI commentary: with a watcher connected, +11 validated AI lines in
+  2 minutes and zero Gemini 429s; with nobody watching, zero LLM spend.
