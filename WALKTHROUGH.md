@@ -54,7 +54,10 @@ Three different walls, one per feature:
 
 The single free instance breaks first: one Node process holding 100k
 WebSocket connections runs out of memory/file descriptors, and every ball
-fan-out is O(clients) JSON serialisation on one CPU. The database is not the
+fan-out still has to write to 100k sockets from one CPU — although the
+message itself is serialised only once: `hub.ts` broadcast stringifies
+each message a single time and sends that same payload string to every
+client, so JSON serialisation is O(1) per ball, not per fan. The database is not the
 bottleneck — broadcast is from memory and balls are one small insert every
 2.5 s — and neither is the LLM, which is budgeted and shared (one line per
 ball for everyone).
@@ -62,9 +65,9 @@ ball for everyone).
 Fix path, in order: (1) run several app instances behind a load balancer
 with sticky WebSocket routing, sharing events through Redis pub/sub — the
 `Bus` interface already supports this (`REDIS_URL`), including cross-instance
-rate limits and the single-simulator lock; (2) serialise each ball message
-once and reuse the string for all sockets, and add per-socket backpressure
-limits (already: backed-up sockets are dropped); (3) move chat/leaderboard
+rate limits and the single-simulator lock; (2) per-socket backpressure
+limits (already: backed-up sockets are dropped; serialise-once broadcast
+is also already in place, see above); (3) move chat/leaderboard
 reads to caches (leaderboard already is) and add a CDN for the static
 frontend; (4) shard matches across instances by `matchId` when there is more
 than one match. The scorecard derivation and prediction locking stay correct

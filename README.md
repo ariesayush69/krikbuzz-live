@@ -114,8 +114,7 @@ with a bounded recovery check; no retry stacking behind a busy pool), and
 `auth_timing` /
 `prediction_timing` / `db_timeout_retry` / `slow_ball_insert` /
 `slow_request` logs separate DB time from hashing time so the next
-outlier is attributable. Load test from a clean vantage point: GitHub Actions →
-"Load test (live URL)" workflow (50 clients × 120s by default).
+outlier is attributable.
 
 ### Free-tier trade-offs (honest)
 
@@ -175,7 +174,7 @@ source (llm/template) is logged per line and shown in the UI + API
 (`commentaryStats`). With no key at all, template commentary + keyword ask +
 blocklist moderation fully work.
 
-### AI usage log (how to read it)
+### Commentary stats
 
 - `GET /api/matches` → `commentaryStats {llm, template}`: how many stored
   commentary lines came from the LLM vs templates (persisted across
@@ -191,6 +190,49 @@ blocklist moderation fully work.
   `llmStats` (attempts/received/validated/rejected/llm-null since boot),
   `ask_timing` (`intent`, `keywordHit`, `llmMs`, `totalMs`).
   No prompts, keys or user text are logged.
+
+## AI usage log (development)
+
+This project was built with AI assistance, disclosed plainly:
+
+- **Claude** — Ayush's AI mentor: wrote the original build prompt/spec and
+  gave deployment guidance (free-tier hosting choices, Supabase connection
+  string guidance).
+- **Muse (Ultron)** — implementation: application code, tests,
+  documentation, debugging, live endpoint checks and load tests, working
+  in small commits against the spec.
+- **Ayush** — all accounts and credentials (Render, Neon, Supabase,
+  GitHub, UptimeRobot, Gemini API key), every deploy step and environment
+  variable change, the Neon → Supabase database switch, manual testing
+  with screenshots, and the product decisions: free route only, deploy a
+  basic version first and improve after, removing the idle-pause and
+  commentary-batching experiments, not raising the LLM caps, and the
+  final code freeze.
+
+Mistakes caught and fixed along the way (kept here because they shaped
+the current design):
+
+- Password hashing was briefly sped up with scrypt N=4096, below the
+  security floor; replaced with argon2id at the OWASP minimum
+  (m=19 MiB, t=2, p=1), async, with legacy hashes still verifying.
+- AI commentary acceptance was very low at first: small batches ate the
+  per-minute budget, the output token limit truncated the JSON reply,
+  and the prompt invited number words that grounded validation correctly
+  rejects. Batching was later removed entirely; every ball now gets an
+  immediate template line and an AI line only within the free caps.
+- PWA static files (manifest, service worker, icons) returned HTML on the
+  live URL because an old commit was deployed; deploying the latest
+  commit fixed it — the code was correct.
+- Supabase connection strings took several attempts: pooler username must
+  be `postgres.<project-ref>`, `DATABASE_URL` needs the `?` before
+  `pgbouncer=true`, and `DIRECT_URL` must be the Session pooler (5432),
+  not the direct connection string.
+- A stale idle-pause test survived in the repo after the feature was
+  removed and failed a fresh-clone `npm test` (53 pass / 1 fail); the
+  test was removed and the fresh clone passes 55/55.
+- Free-tier maths showed the always-on simulator would exhaust Neon's
+  100 CU-hours/month around 17 January, which is why the database moved
+  to Supabase Free with 50,000-ball retention.
 
 ## Environment variables
 
