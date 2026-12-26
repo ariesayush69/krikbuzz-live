@@ -25,7 +25,7 @@ once, in order.
 Three different walls, one per feature:
 
 - **Commentary**: the model only ever sees one ball's facts (or a labelled
-  batch of up to 6 balls), never the whole match. Its line is then checked
+  single ball), never the whole match. Its line is then checked
   by code (`validateCommentary` in `src/server/commentary.ts`): one short
   line, and every number, number word ("six", "four") and player name in the
   line must come from that ball's data. Fail any check and the line is thrown

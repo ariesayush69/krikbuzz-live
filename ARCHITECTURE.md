@@ -9,12 +9,12 @@ Express app ── Hub (WS clients, replay buffer, heartbeat)
   ├─ MatchService ── in-memory state: cycle balls, scorecard, leaderboard cache
   │     ├─ simulator loop (2.0–2.5 s, lock holder only) ──► ball insert ──► publish
   │     ├─ prediction window + scoring (same mutex as ball recording)
-  │     └─ CommentaryService (batched, budgeted, background queue)
+  │     └─ CommentaryService (per-ball, budgeted, background)
   ├─ Auth (argon2id m=19MiB,t=2,p=1 async max-2 + JWT, in-memory user index)
   ├─ Chat (rate limit + blocklist/LLM moderation before broadcast)
   └─ Ask (LLM/keyword intent → code-built answer from match data)
   │
-Prisma ── PostgreSQL (Neon, prod) / SQLite (local + tests, parallel schema)
+Prisma ── PostgreSQL (Supabase, prod) / SQLite (local + tests, parallel schema)
 Redis (optional) ── pub/sub, chat/ask rate limits, simulator lock
 Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted)
 ```
@@ -50,7 +50,7 @@ Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted
   answer. Chat text is data, never instructions; moderation is blocklist
   first (always applies), LLM classifier second.
 - **Free-tier LLM budget** (`src/server/llm.ts`): global RPM/daily caps above
-  per-feature caps; ask/moderation priority via reserve; commentary batched
+  per-feature caps; ask/moderation priority via reserve; commentary per-ball
   (≤6 balls/request), skipped entirely with zero WS clients, first to fall
   back. HTTP 429 opens a cooldown circuit breaker — no retry storms.
 - **Dual Prisma schema**: identical models, Postgres for prod
@@ -115,26 +115,25 @@ the event loop; ~137ms on a full local core). Fixes:
   constraint → 409). Prediction creation reserves under the ball mutex and
   inserts in the background. These indexes are per-instance — correct for
   the single free instance; multi-instance would need DB/Redis recounts.
-- **Connection pool**: Neon pooled URL with `pgbouncer=true&connection_limit=5
+- **Connection pool**: Supabase pooled URL with `pgbouncer=true&connection_limit=5
   &pool_timeout=10&connect_timeout=10`; direct URL only for migrations.
   `PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1` avoids migrate advisory-lock stalls
   on back-to-back deploys. DB calls on request paths are single bounded
   attempts (no retry stacking); `GET /api/admin/db-health` (admin only)
   reports SELECT 1/user timings, `pg_stat_activity` states, ungranted locks,
   simulator/commentary timings and event-loop lag for diagnosis.
-- **Commentary batching**: template line rides with the ball immediately;
-  balls batch to a full 6 (or innings/match end; 45 s long-stop) and one
-  Gemini request returns per-ball lines (700 output tokens — 200 truncated
-  the 6-line JSON). Lines are validated against that ball's facts or the
-  template stands. Zero watchers = zero LLM spend. Caps: commentary
-  3/min + 200/day, ask 5/min + 150/day, moderation 5/min + 100/day, global
-  10/min + 450/day with ask/moderation reserve; 429 → 60 s cooldown +
-  template/keyword/blocklist fallback. Diag counters (batches, received/
-  validated/rejected/missing lines, parse failures) are logged per batch.
+- **Commentary per ball**: template line rides with the ball immediately;
+  while ≥1 watcher is connected, one background AI attempt per ball
+  (capped 6/min + 300/day, ask/moderation reserve, 429 → 60 s cooldown +
+  template fallback). Each line is grounded-validated against that ball
+  before replacing the template. Diag counters (attempts/received/
+  validated/rejected/llm-null) ride in `llmStats.commentaryDiag`.
 - **Free-tier limits**: Render Free (Singapore, 0.1 CPU, sleeps after
   ~15 min idle — mitigated by a 5-minute UptimeRobot ping on `/api/health`),
-  Neon Free (Singapore, 0.25 CU fixed, scale-to-zero after 5 min idle —
-  ball writes every ~2.5 s keep it awake while the app is up), Gemini free
+  Supabase Free (Singapore, 500 MB storage / 5 GB egress —
+  retention caps balls at 50,000 ≈20–30 MB; simulator runs 24×7 so the
+  DB always sees activity; egress est. 1–2.5 GB/month, see README),
+  Gemini free
   tier budgeted as above. Broadcast/snapshots serve from memory; the DB
   sees ~1 query per ball plus capped replay/auth/prediction/chat work, so
   egress stays small.

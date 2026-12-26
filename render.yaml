@@ -1,4 +1,4 @@
-# Krikbuzz Live — Render Free web service (Singapore) + Neon Free Postgres.
+# Krikbuzz Live — Render Free web service (Singapore) + Supabase Free Postgres (Singapore).
 # Free tier note: the service spins down after ~15 min without inbound
 # traffic and cold-starts in ~1 min. Keep it awake during judging with a
 # free external uptime monitor pinging GET /api/health every 5 minutes
@@ -17,9 +17,9 @@ services:
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL
-        sync: false # Neon POOLED string + ?sslmode=require&pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10 (Singapore project, same region as this service)
+        sync: false # Supabase POOLED string (port 6543) + ?pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10 (Singapore project, same region as this service)
       - key: DIRECT_URL
-        sync: false # Neon direct connection string (Prisma migrations)
+        sync: false # Supabase direct connection string (port 5432) (Prisma migrations)
       - key: JWT_SECRET
         generateValue: true
       - key: ADMIN_EMAIL
@@ -35,9 +35,9 @@ services:
       - key: LLM_DAILY_LIMIT
         value: "450"
       - key: COMMENTARY_LLM_PER_MIN
-        value: "3"
+        value: "6"
       - key: COMMENTARY_LLM_DAILY
-        value: "200"
+        value: "300"
       - key: ASK_LLM_PER_MIN
         value: "5"
       - key: ASK_LLM_DAILY

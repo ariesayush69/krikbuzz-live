@@ -56,20 +56,18 @@ npm run load-test -- https://<live-url> 50 120      # against the deployed URL
 
 Load test reports missed balls and p50/p95/max latency from server timestamp.
 
-## Deploy (free route: Render Free + Neon Free + Gemini free tier)
+## Deploy (free route: Render Free + Supabase Free + Gemini free tier)
 
-1. **Neon**: create a free project (0.25 CU fixed) **in AWS Asia Pacific
-   (Singapore)** — same region as the Render service; a region mismatch adds
-   cross-region latency to every query. Copy the **pooled** connection
-   string → `DATABASE_URL` and append exactly
-   `?sslmode=require&pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10`
-   (`pgbouncer=true` is required for Prisma through Neon's pooler, otherwise
-   prepared-statement churn can stall queries; keep the pool small on the
-   free compute; `pool_timeout`/`connect_timeout` bound how long a request
-can queue for a pooled connection instead of stalling for tens of
-seconds). Copy the **direct** string → `DIRECT_URL` (migrations,
-   no pgbouncer params). Note Neon free scales to zero after 5 min idle —
-   the simulator's ball insert every ~2.5s keeps it awake while the app is up.
+1. **Supabase**: create a free project in **Singapore** (same region as the
+   Render service). Copy the **pooled** connection string (Transaction
+   pooler, port 6543) → `DATABASE_URL`, appending
+   `?pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10`
+   (`pgbouncer=true` is required for Prisma through the pooler; keep the
+   pool small; the timeouts bound queueing instead of stalling). Copy the
+   **direct** string (port 5432) → `DIRECT_URL` (migrations, no pgbouncer
+   params). An empty database is fine: `prisma migrate deploy` creates the
+   tables at start, and the app seeds the demo match, the admin (from
+   `ADMIN_EMAIL`/`ADMIN_PASSWORD`) and the test fan on first boot.
 2. **Gemini**: create a free API key in Google AI Studio. It goes **only**
    into Render env as `GEMINI_API_KEY` — never in code, git or logs.
 3. **Render**: New → Blueprint → this repo (`render.yaml`: free plan,
@@ -106,10 +104,10 @@ query), and predictions reserve under the ball mutex then insert in the
 background — measured live before this: signup 4.7s / login 4.4s /
 prediction 5.2s, almost all of it Prisma query-engine CPU on 0.1 CPU
 (argon2id hash ~39ms / verify ~27ms on a full local core). DB-backed
-requests can still stall if the Neon pooler/region is misconfigured
+requests can still stall if the pooler/region is misconfigured
 (measured: in-memory endpoints ~0.5s while DB lookups took 37-132s —
-pool queueing behind `connection_limit=5`, a pooler reconnect, or Neon
-compute wake are the plausible mechanisms; not proven which). Auth DB
+pool queueing behind `connection_limit=5` or a pooler reconnect are the
+plausible mechanisms; not proven which). Auth DB
 calls are single bounded attempts (login/auth lookup 2s, signup insert 8s
 with a bounded recovery check; no retry stacking behind a busy pool), and
 `auth_timing` /
@@ -122,28 +120,31 @@ outlier is attributable. Load test from a clean vantage point: GitHub Actions �
 
 - Render Free sleeps; the 5-minute health ping mitigates it during judging
   but is not the spec's "never sleeps" paid plan. Cold start after sleep is
-  ~1 min, then state rebuilds from Neon and balls resume.
-- Neon Free autosuspend is fine while the app is awake (ball writes every
-  ~2.5 s keep it active). DB writes retry with backoff so a cold DB does not
-  kill the simulator; gaps over 3 s are logged.
-- **Idle pause + retention (runs unattended to 31 Jan on free tiers).**
-  Always-on ball writes would keep Neon awake 24×7: 0.25 CU × 24 h =
-  6 CU-hours/day, i.e. 186 CU-hours in January against the 100 CU-hour
-  free limit — compute would run out around 17 Jan. Instead the simulator
-  runs while someone is viewing (WebSocket client, or matches/balls API
-  hit; the health ping does **not** count) and for 10 minutes after the
-  last viewer (`IDLE_GRACE_MS=600000`), then pauses DB writes so Neon can
-  scale to zero. A new viewer wakes it immediately — next ball within
-  3 s, then the normal 2.0–2.5 s cadence; `seq` continues, never resets.
-  At ~4 viewing-hours/day January compute is ~31 CU-hours, inside the
-  limit. Storage is capped too: only the last 20,000 balls are kept
-  (`BALL_RETENTION=20000`, ~14 viewing-hours of replay; current-cycle and
-  unscored-prediction balls are never deleted, nor are predictions,
-  users or the leaderboard), and chat keeps the last 500 messages
-  (`CHAT_RETENTION=500`). Reconnect with a `since` older than retention
-  returns the retained balls + snapshot (REST adds `truncated: true`),
-  never an error. Commentary totals survive retention via retired
-  counters on the match row.
+  ~1 min, then state rebuilds from the database and balls resume.
+- The simulator runs **24×7** (ball every 2.0–2.5 s, viewed or not), so
+  the database always sees activity. DB writes retry with backoff so a
+  cold DB does not kill the simulator; gaps over 3 s are logged.
+- **Retention (runs unattended to 31 Jan on Supabase Free).** Only the
+  latest 50,000 balls + their commentary are kept
+  (`BALL_RETENTION=50000`, ≈35 hours of replay; cleanup at boot and every
+  ~500 balls, batched deletes; current-cycle and unscored-prediction
+  balls are never deleted, nor are predictions, users or the
+  leaderboard), and chat keeps the last 500 messages
+  (`CHAT_RETENTION=500`). `seq` never resets (persisted high-water mark).
+  Reconnect with a `since` older than retention returns the retained
+  balls + snapshot (REST adds `truncated: true`), never an error.
+  Commentary totals survive retention via retired counters.
+  **Supabase maths (assumptions labelled):** storage — 50,000 ball rows
+  at an assumed ~400–600 bytes/row incl. commentary text + indexes ≈
+  **20–30 MB**, plus users/predictions/chat (small) — far under the
+  500 MB free limit, and capped by retention however long it runs.
+  Egress (5 GB/month free) — DB↔app traffic is dominated by ball inserts:
+  34,560 inserts/day at an assumed ~1–2 KB request+response each ≈
+  35–70 MB/day ≈ **1–2 GB/month**, plus batched commentary updates,
+  auth/prediction/chat queries and capped replay (small at judging
+  scale). Estimate, not a measurement: total ≈1–2.5 GB/month, inside
+  the 5 GB limit. Broadcast/snapshots serve from memory, so viewers do
+  not add DB egress.
 - Bandwidth/egress: broadcast and snapshots are served from memory — no
   per-client DB query. DB is touched only for ball insert, capped reconnect
   replay (indexed `seq` query), auth, predictions, capped chat history
@@ -155,15 +156,13 @@ outlier is attributable. Load test from a clean vantage point: GitHub Actions �
 ## LLM budget + fallbacks
 
 Global caps (`LLM_RPM_LIMIT=10`, `LLM_DAILY_LIMIT=450`) sit above per-feature
-caps (commentary 3/min + 200/day, ask 5/min + 150/day, moderation 5/min +
+caps (commentary 6/min + 300/day, ask 5/min + 150/day, moderation 5/min +
 100/day). Ask + moderation have priority: commentary only spends global
 budget above a reserve, and only when at least one WebSocket client is
 watching (zero clients = template lines, zero LLM spend). Commentary is
-batched (up to 6 balls / one over per request = 1 LLM request; flush on a
-full 6-ball batch or innings/match end, 45 s long-stop timer — partial
-batches used to eat the 3/min cap, and output tokens are 700 so the
-6-line JSON is not truncated) and each line is validated
-against that ball's numbers/names. On HTTP 429: immediate fallback +
+per ball: one background AI attempt for that ball only (demand 24/min
+while watched, capped at 6/min + 300/day, so most balls keep their
+template line), each line validated against that ball's numbers/names. On HTTP 429: immediate fallback +
 60 s circuit-breaker cooldown (`LLM_429_COOLDOWN_MS`), no retries. Commentary
 source (llm/template) is logged per line and shown in the UI + API
 (`commentaryStats`). With no key at all, template commentary + keyword ask +
@@ -181,16 +180,16 @@ blocklist moderation fully work.
   the 60 s post-429 cooldown. `rateLimited: 0` + rising `budgetSkips` means
   our own caps — not Gemini — are the limiter.
 - Server logs (one JSON object per line): `commentary` per line
-  (`ballSeq`, `source`, running totals), `commentary_batch` per batch
-  (balls in batch, lines received/validated/rejected/missing, parse
-  failures), `ask_timing` (`intent`, `keywordHit`, `llmMs`, `totalMs`).
+  (`ballSeq`, `source`, running totals) and `commentaryDiag` in
+  `llmStats` (attempts/received/validated/rejected/llm-null since boot),
+  `ask_timing` (`intent`, `keywordHit`, `llmMs`, `totalMs`).
   No prompts, keys or user text are logged.
 
 ## Environment variables
 
 See `.env.example` (names only, no values for secrets). Production set:
-`NODE_ENV=production`, `DATABASE_URL` (Neon pooled), `DIRECT_URL` (Neon
-direct), `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`,
+`NODE_ENV=production`, `DATABASE_URL` (Supabase pooled), `DIRECT_URL`
+(Supabase direct), `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`,
 `GEMINI_MODEL=gemini-3.5-flash-lite`, the `LLM_*` / `*_LLM_*` budget vars
 above, `REDIS_URL` (optional, empty = in-memory), `SIMULATOR_INTERVAL_MS=2500`.
 `PORT` is provided by Render.
@@ -250,7 +249,7 @@ simulate) and other API GETs are never cached. `sw.js` is served
 | M3 | Realtime + reconnect | ✅ | 50 WS clients × 120 s live: 50/50 connected, 0 missed balls, p95 latency <400 ms (max 357 ms). Reconnect with `since=<seq>` replays missed balls in order, no duplicates (also `tests/reconnect.test.ts`) |
 | M4 | Predictions + leaderboard | ✅ | Duplicate same-over prediction 409, prediction after the over starts 409 (locked), adjacent-bucket 3 points observed live (10 exact / 3 adjacent / 0), leaderboard + WS updates |
 | M5 | Fan chat | ✅ | 6th message inside 10 s → 429 live; abusive message 422 and never broadcast; blocklist applies even if the LLM classifier is down |
-| M6 | AI commentary + Ask | ✅ | Batched commentary (6 balls/request, only while ≥1 client watches, template instantly then validated AI line replaces it; +11 AI lines in 2 min watched after the batching fix, zero Gemini 429s). Ask answers from match data only, out-of-scope refused |
+| M6 | AI commentary + Ask | ✅ | Per-ball commentary (one AI attempt per ball only while ≥1 client watches, template instantly then validated AI line replaces it; budget-capped, zero Gemini 429s observed live). Ask answers from match data only, out-of-scope refused |
 | M7 | UI | ✅ | Mobile-first match centre, sticky scoreboard, predict/leaderboard/chat/ask, loading/empty/error + reconnecting states, keyboard/focus/labels/`aria-live` |
 | Bonus | PWA offline scorecard | ✅ | Manifest + icons + service worker; last scorecard shown offline with an "Offline — last updated" label |
 | Bonus | G1 two instances (Redis) | ⏳ not yet | Redis pub/sub/lock/rate-limit code path exists behind `REDIS_URL`; not deployed as two live instances |
