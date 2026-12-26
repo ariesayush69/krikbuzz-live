@@ -31,7 +31,7 @@ beforeAll(async () => {
   await prisma.user.deleteMany();
   await prisma.match.deleteMany();
   bus = createBus();
-  service = new MatchService(prisma, bus, null, { idleGraceMs: 400, ballRetention: 20, chatRetention: 5 });
+  service = new MatchService(prisma, bus, null, { ballRetention: 20, chatRetention: 5 });
   await service.init();
   app = createApp(prisma, bus, service, null);
   server = http.createServer(app);
@@ -46,25 +46,27 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-describe('idle pause + wake (free-tier survival)', () => {
-  it('pauses after grace with no viewer; new viewer wakes with ball <3s', async () => {
+describe('empty-database bootstrap + 24x7 simulator', () => {
+  it('init seeds demo match, admin and test fan (idempotent)', async () => {
+    expect(await prisma.match.findUnique({ where: { id: 'demo' } })).not.toBeNull();
+    const admin = await prisma.user.findFirst({ where: { role: 'admin' } });
+    expect(admin).not.toBeNull();
+    const fan = await prisma.user.findUnique({ where: { email: 'testfan@krikbuzz.live' } });
+    expect(fan?.role).toBe('fan');
+    // Re-init must not duplicate or overwrite the test fan.
+    const { MatchService } = await import('../src/server/service.js');
+    const again = new MatchService(prisma, bus, null, { ballRetention: 20, chatRetention: 5 });
+    await again.init();
+    expect(await prisma.user.count({ where: { email: 'testfan@krikbuzz.live' } })).toBe(1);
+    const fan2 = await prisma.user.findUnique({ where: { email: 'testfan@krikbuzz.live' } });
+    expect(fan2.passwordHash).toBe(fan.passwordHash);
+  });
+
+  it('simulator keeps bowling with zero viewers (24x7)', async () => {
     const stop = service.startSimulator('test-owner');
-    await wait(300);
-    const seqWhileViewed = service.lastSeq;
-    expect(seqWhileViewed).toBeGreaterThan(0);
-    // No viewers: after 400ms grace the simulator must pause (no DB writes).
-    await wait(1500);
-    expect(service.simulatorPaused).toBe(true);
-    const pausedSeq = service.lastSeq;
-    await wait(800);
-    expect(service.lastSeq).toBe(pausedSeq); // frozen while idle
-    // New viewer wakes it: next ball within 3s.
-    const wokeAt = Date.now();
-    service.noteViewer();
-    while (service.lastSeq === pausedSeq && Date.now() - wokeAt < 3000) await wait(25);
-    expect(service.lastSeq).toBe(pausedSeq + 1);
-    expect(Date.now() - wokeAt).toBeLessThan(3000);
-    expect(service.simulatorPaused).toBe(false);
+    const startSeq = service.lastSeq;
+    await wait(2600);
+    expect(service.lastSeq).toBeGreaterThan(startSeq);
     stop();
   });
 });
@@ -92,7 +94,7 @@ describe('retention (last N balls, chat cap)', () => {
     // Once scored, old balls beyond retention (159-20=139) are deleted.
     await prisma.prediction.update({ where: { id: unscored.id }, data: { scored: true, points: 3 } });
     result = await service.runRetention();
-    expect(result.ballsDeleted).toBeGreaterThanOrEqual(40); // idle-test balls + seq 100..139
+    expect(result.ballsDeleted).toBeGreaterThanOrEqual(40); // simulator balls + seq 100..139
     const remaining = await prisma.ball.findMany({ orderBy: { seq: 'asc' }, select: { seq: true, cycle: true } });
     expect(remaining[0].seq).toBe(140);
     expect(remaining.filter((b: any) => b.cycle === 2)).toHaveLength(10); // current cycle intact
@@ -105,7 +107,7 @@ describe('retention (last N balls, chat cap)', () => {
 
   it('restart rebuild after retention: scorecard + seq continue, stats preserved', async () => {
     const { MatchService } = await import('../src/server/service.js');
-    const revived = new MatchService(prisma, bus, null, { idleGraceMs: 400, ballRetention: 20, chatRetention: 5 });
+    const revived = new MatchService(prisma, bus, null, { ballRetention: 20, chatRetention: 5 });
     await revived.init();
     expect(revived.lastSeq).toBe(159);
     expect(revived.cycle).toBe(2);
