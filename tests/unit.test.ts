@@ -160,7 +160,7 @@ describe('commentary grounding', () => {
     const b = ball({ batterRuns: 4, runs: 4 });
     const card = deriveScorecard('demo', 1, [b], seq);
     const msgs: any[] = []; const saved: any[] = [];
-    const llm = { name: 'fake', complete: async () => JSON.stringify([{ ballSeq: b.seq, line: 'Arjun Vale hits a four, score 4/0.' }]) };
+    const llm = { name: 'fake', complete: async () => 'Arjun Vale hits a four, score 4/0.' };
     const svc = new CommentaryService(llm as any, async (s2, text, source) => { saved.push({ s2, text, source }); }, (m) => msgs.push(m));
     svc.hasWatchers = () => true;
     const immediate = svc.enqueue(b, card);
@@ -169,7 +169,7 @@ describe('commentary grounding', () => {
     expect(msgs).toHaveLength(1);
     expect(msgs[0]).toMatchObject({ type: 'commentary', ballSeq: b.seq, source: 'template' });
     expect(svc.stats).toEqual({ llm: 0, template: 1 });
-    await svc.flush();
+    await new Promise((r) => setTimeout(r, 50)); // background per-ball AI attempt
     expect(msgs).toHaveLength(2);
     expect(msgs[1]).toMatchObject({ type: 'commentary', ballSeq: b.seq, source: 'llm', text: 'Arjun Vale hits a four, score 4/0.' });
     // Upgrade moves the count: still exactly one counted line for this ball.
@@ -179,46 +179,41 @@ describe('commentary grounding', () => {
 });
 
 describe('commentary acceptance counters (mock LLM)', () => {
-  it('counts validated vs rejected vs missing, prompt forbids number words', async () => {
+  it('per-ball attempt: validated vs rejected, prompt forbids number words', async () => {
     seq = 400;
-    const balls = [ball({ batterRuns: 4, runs: 4 }), ball({ batterRuns: 1, runs: 1 }), ball({ batterRuns: 0, runs: 0 })];
+    const balls = [ball({ batterRuns: 4, runs: 4 }), ball({ batterRuns: 1, runs: 1 })];
     const card = deriveScorecard('demo', 1, balls, seq);
     let systemSeen = '';
-    const llm = { name: 'fake', complete: async (system: string) => {
-      systemSeen = system;
-      return JSON.stringify([
-        { ballSeq: balls[0].seq, line: 'Arjun Vale drives it to the boundary.' },
-        { ballSeq: balls[1].seq, line: 'Arjun Vale takes two.' }, // number word not in facts -> rejected
-        // balls[2] missing
-      ]);
-    } };
+    const replies = ['Arjun Vale drives it to the boundary.', 'Arjun Vale takes seven.']; // 2nd: number word not in facts
+    const llm = { name: 'fake', complete: async (system: string) => { systemSeen = system; return replies.shift(); } };
     const svc = new CommentaryService(llm as any, async () => {}, () => {});
     svc.hasWatchers = () => true;
     for (const b of balls) svc.enqueue(b, card);
-    await svc.flush();
+    await new Promise((r) => setTimeout(r, 50));
     expect(systemSeen).toContain('NEVER use number words');
     expect(systemSeen).toContain('MAX 20 words');
-    expect(svc.diag).toMatchObject({ batches: 1, ballsInBatches: 3, linesReceived: 2, linesValidated: 1, linesRejected: 1, linesMissing: 1, parseFailures: 0 });
-    expect(svc.stats).toEqual({ llm: 1, template: 2 });
+    expect(svc.diag).toMatchObject({ attempts: 2, linesReceived: 2, linesValidated: 1, linesRejected: 1, llmNull: 0 });
+    expect(svc.stats).toEqual({ llm: 1, template: 1 });
   });
 
-  it('counts parse failures and llm-null batches, templates stand', async () => {
+  it('llm-null (budget/429) and no-watchers: template stands, zero spend', async () => {
     seq = 500;
     const b = ball({ batterRuns: 2, runs: 2 });
     const card = deriveScorecard('demo', 1, [b], seq);
-    const bad = new CommentaryService({ name: 'fake', complete: async () => 'not json at all' } as any, async () => {}, () => {});
-    bad.hasWatchers = () => true;
-    bad.enqueue(b, card);
-    await bad.flush();
-    expect(bad.diag.parseFailures).toBe(1);
-    expect(bad.stats).toEqual({ llm: 0, template: 1 });
-
     const nul = new CommentaryService({ name: 'fake', complete: async () => null } as any, async () => {}, () => {});
     nul.hasWatchers = () => true;
     nul.enqueue(b, card);
-    await nul.flush();
-    expect(nul.diag.llmNullBatches).toBe(1);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(nul.diag.llmNull).toBe(1);
     expect(nul.stats).toEqual({ llm: 0, template: 1 });
+
+    let calls = 0;
+    const quiet = new CommentaryService({ name: 'fake', complete: async () => { calls += 1; return 'x'; } } as any, async () => {}, () => {});
+    quiet.hasWatchers = () => false;
+    quiet.enqueue(b, card);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toBe(0);
+    expect(quiet.stats).toEqual({ llm: 0, template: 1 });
   });
 });
 
