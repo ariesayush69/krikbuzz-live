@@ -76,6 +76,21 @@ describe('auth and roles (M1)', () => {
   });
 });
 
+describe('admin db-health diagnostic', () => {
+  it('admin gets timings, fan 403, no token 401, no secrets', async () => {
+    const res = await request(world.app).get('/api/admin/db-health')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(res.status).toBe(200);
+    expect(typeof res.body.select1Ms).toBe('number');
+    expect(typeof res.body.userCountMs).toBe('number');
+    expect(res.body.simulator.lastSeq).toBeGreaterThan(0);
+    expect(JSON.stringify(res.body)).not.toContain('passwordHash');
+    expect((await request(world.app).get('/api/admin/db-health')
+      .set('Authorization', `Bearer ${fanToken}`)).status).toBe(403);
+    expect((await request(world.app).get('/api/admin/db-health')).status).toBe(401);
+  });
+});
+
 describe('simulate admin only', () => {
   it('fan 403, admin advances balls with increasing seq', async () => {
     expect((await request(world.app).post('/api/matches/demo/simulate')

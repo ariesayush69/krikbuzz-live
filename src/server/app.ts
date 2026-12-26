@@ -270,6 +270,62 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     return res.json({ balls, scorecard: service.scorecard });
   });
 
+  // ---- Admin DB diagnostic (measure before shortcut) ----
+  // Admin-only, no secrets, no query text / user data. Proves whether auth
+  // latency is DB/pool queueing (pg_stat_activity wait events, longest
+  // query age, ungranted locks) vs app CPU, and whether simulator /
+  // commentary writes are occupying the pool (connection_limit=5).
+  app.get('/api/admin/db-health', requireAuth, async (req, res) => {
+    if (req.user!.role !== 'admin') return res.status(403).json({ error: 'admin only' });
+    const timed = async <T,>(fn: () => Promise<T>): Promise<{ ms: number; value?: T; error?: string }> => {
+      const started = Date.now();
+      try {
+        const value = await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('diagnostic query timeout 5s')), 5000)),
+        ]);
+        return { ms: Date.now() - started, value };
+      } catch (err) {
+        return { ms: Date.now() - started, error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+    const num = (v: unknown) => (typeof v === 'bigint' ? Number(v) : v);
+    const select1 = await timed(() => prisma.$queryRawUnsafe('SELECT 1 AS ok'));
+    const userCount = await timed(() => prisma.user.count());
+    const userLookup = await timed(() => prisma.user.findUnique({ where: { email: req.user!.email }, select: { id: true } }));
+    const isPostgres = config.databaseUrl.startsWith('postgres');
+    let activity: unknown = null;
+    let locks: unknown = null;
+    if (isPostgres) {
+      const act = await timed(() => prisma.$queryRawUnsafe<any[]>(`
+        SELECT state, wait_event_type, wait_event, count(*)::int AS n,
+               max(extract(epoch FROM (now() - query_start)))::float AS longest_query_age_s,
+               max(extract(epoch FROM (now() - xact_start)))::float AS longest_xact_age_s
+        FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+        GROUP BY state, wait_event_type, wait_event ORDER BY n DESC`));
+      activity = act.error ? { error: act.error, ms: act.ms } : { ms: act.ms, rows: (act.value ?? []).map((r: any) => ({ state: r.state, waitEventType: r.wait_event_type, waitEvent: r.wait_event, n: num(r.n), longestQueryAgeS: r.longest_query_age_s, longestXactAgeS: r.longest_xact_age_s })) };
+      const lk = await timed(() => prisma.$queryRawUnsafe<any[]>(
+        'SELECT count(*)::int AS ungranted FROM pg_locks WHERE NOT granted'));
+      locks = lk.error ? { error: lk.error, ms: lk.ms } : { ms: lk.ms, ungranted: num(lk.value?.[0]?.ungranted ?? 0) };
+    }
+    return res.json({
+      postgres: isPostgres,
+      select1Ms: select1.ms, select1Error: select1.error ?? null,
+      userCountMs: userCount.ms, userCount: userCount.value ?? null, userCountError: userCount.error ?? null,
+      userLookupMs: userLookup.ms, userLookupFound: !!userLookup.value, userLookupError: userLookup.error ?? null,
+      activity, locks,
+      simulator: {
+        lastSeq: service.lastSeq, cycle: service.cycle,
+        lastBallInsertMs: service.lastBallInsertMs,
+        lastCommentaryFlushMs: service.lastCommentaryFlushMs,
+        commentaryQueueDepth: service.commentaryQueueDepth,
+        pendingPredictions: service.pendingPredictions,
+        pendingPredictionInserts: service.pendingPredictionInserts,
+        userIndexSize: service.userIndex.size,
+      },
+    });
+  });
+
   app.use('/api', (_req, res) => res.status(404).json({ error: 'not found' }));
 
   // ---- Built frontend (one service, one origin) ----

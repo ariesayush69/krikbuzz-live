@@ -63,6 +63,11 @@ export class MatchService {
   private commentaryQueue = new Map<number, { text: string; source: string }>();
   private commentaryFlushTimer: NodeJS.Timeout | null = null;
   private lastBallAt = 0;
+  /** Diagnostic timings (admin db-health): last DB write costs + queue. */
+  lastBallInsertMs: number | null = null;
+  lastCommentaryFlushMs: number | null = null;
+  get commentaryQueueDepth() { return this.commentaryQueue.size; }
+  get pendingPredictionInserts() { return this.predictionInserts.size; }
   private persistedCycle = 1;
 
   constructor(private prisma: PrismaClient, private bus: Bus, llm: LlmProvider | null) {
@@ -183,9 +188,11 @@ export class MatchService {
     }
     params.push(MATCH_ID);
     const sql = `UPDATE "Ball" SET "commentary" = CASE "seq" ${textCases.join(' ')} END, "commentarySource" = CASE "seq" ${sourceCases.join(' ')} END WHERE "seq" IN (${seqMarks.join(',')}) AND "matchId" = ${ph(params.length)}`;
+    const flushStarted = Date.now();
     await this.prisma.$executeRawUnsafe(sql, ...params).catch((err) => {
       console.warn('[commentary] batch persist failed:', err instanceof Error ? err.message : err);
     });
+    this.lastCommentaryFlushMs = Date.now() - flushStarted;
   }
 
   snapshot() {
@@ -237,6 +244,7 @@ export class MatchService {
       }
       if (!row) throw lastErr instanceof Error ? lastErr : new Error('ball insert failed');
       const insertMs = Date.now() - insertStarted;
+      this.lastBallInsertMs = insertMs;
       if (insertMs > 500) console.warn(JSON.stringify({ event: 'slow_ball_insert', seq, ms: insertMs }));
 
       const now = Date.now();
