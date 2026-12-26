@@ -178,6 +178,50 @@ describe('commentary grounding', () => {
   });
 });
 
+describe('commentary acceptance counters (mock LLM)', () => {
+  it('counts validated vs rejected vs missing, prompt forbids number words', async () => {
+    seq = 400;
+    const balls = [ball({ batterRuns: 4, runs: 4 }), ball({ batterRuns: 1, runs: 1 }), ball({ batterRuns: 0, runs: 0 })];
+    const card = deriveScorecard('demo', 1, balls, seq);
+    let systemSeen = '';
+    const llm = { name: 'fake', complete: async (system: string) => {
+      systemSeen = system;
+      return JSON.stringify([
+        { ballSeq: balls[0].seq, line: 'Arjun Vale drives it to the boundary.' },
+        { ballSeq: balls[1].seq, line: 'Arjun Vale takes two.' }, // number word not in facts -> rejected
+        // balls[2] missing
+      ]);
+    } };
+    const svc = new CommentaryService(llm as any, async () => {}, () => {});
+    svc.hasWatchers = () => true;
+    for (const b of balls) svc.enqueue(b, card);
+    await svc.flush();
+    expect(systemSeen).toContain('NEVER use number words');
+    expect(systemSeen).toContain('MAX 20 words');
+    expect(svc.diag).toMatchObject({ batches: 1, ballsInBatches: 3, linesReceived: 2, linesValidated: 1, linesRejected: 1, linesMissing: 1, parseFailures: 0 });
+    expect(svc.stats).toEqual({ llm: 1, template: 2 });
+  });
+
+  it('counts parse failures and llm-null batches, templates stand', async () => {
+    seq = 500;
+    const b = ball({ batterRuns: 2, runs: 2 });
+    const card = deriveScorecard('demo', 1, [b], seq);
+    const bad = new CommentaryService({ name: 'fake', complete: async () => 'not json at all' } as any, async () => {}, () => {});
+    bad.hasWatchers = () => true;
+    bad.enqueue(b, card);
+    await bad.flush();
+    expect(bad.diag.parseFailures).toBe(1);
+    expect(bad.stats).toEqual({ llm: 0, template: 1 });
+
+    const nul = new CommentaryService({ name: 'fake', complete: async () => null } as any, async () => {}, () => {});
+    nul.hasWatchers = () => true;
+    nul.enqueue(b, card);
+    await nul.flush();
+    expect(nul.diag.llmNullBatches).toBe(1);
+    expect(nul.stats).toEqual({ llm: 0, template: 1 });
+  });
+});
+
 describe('ask intents', () => {
   it('keyword mapping + refusals', () => {
     expect(keywordIntent('what is the score?').intent).toBe('score');

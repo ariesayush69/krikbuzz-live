@@ -29,6 +29,6 @@ export const config = {
   moderationLlmDaily: num(process.env.MODERATION_LLM_DAILY, 100),
   llm429CooldownMs: num(process.env.LLM_429_COOLDOWN_MS, 60000),
   commentaryBatchSize: num(process.env.COMMENTARY_BATCH_SIZE, 6),
-  commentaryBatchMaxWaitMs: num(process.env.COMMENTARY_BATCH_MAX_WAIT_MS, 20000),
+  commentaryBatchMaxWaitMs: num(process.env.COMMENTARY_BATCH_MAX_WAIT_MS, 45000), // long-stop only; full 6-ball batches flush first
   simulatorIntervalMs: num(process.env.SIMULATOR_INTERVAL_MS, 2500),
 };

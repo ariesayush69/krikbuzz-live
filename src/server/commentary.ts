@@ -102,6 +102,11 @@ export function templateCommentary(ball: BallDTO, card: Scorecard): string {
 }
 
 export interface CommentaryStats { llm: number; template: number; }
+export interface CommentaryDiag {
+  batches: number; linesReceived: number; linesValidated: number;
+  linesRejected: number; linesMissing: number; parseFailures: number;
+  llmNullBatches: number; ballsInBatches: number;
+}
 
 interface PendingBall { ball: BallDTO; card: Scorecard; }
 
@@ -117,6 +122,7 @@ interface PendingBall { ball: BallDTO; card: Scorecard; }
  */
 export class CommentaryService {
   stats: CommentaryStats = { llm: 0, template: 0 };
+  diag: CommentaryDiag = { batches: 0, linesReceived: 0, linesValidated: 0, linesRejected: 0, linesMissing: 0, parseFailures: 0, llmNullBatches: 0, ballsInBatches: 0 };
   private pending: PendingBall[] = [];
   private timer: NodeJS.Timeout | null = null;
   private flushing = false;
@@ -141,8 +147,12 @@ export class CommentaryService {
     if (this.llm && this.hasWatchers()) {
       this.pending.push({ ball, card });
       const inn = card.innings[ball.innings - 1];
-      const overEnded = ball.legal && inn.legalBalls % 6 === 0;
-      if (this.pending.length >= config.commentaryBatchSize || overEnded || inn.complete || card.matchComplete) {
+      // Flush only a FULL batch (or innings/match end): flushing small
+      // partial batches at every over end + timer ate the 3-batches/min
+      // cap and starved acceptance (live: 6 calls, +7 budget skips, +3 AI
+      // lines in 120s). A full 6-ball batch every ~15s = 4/min demand vs
+      // 3/min cap, so ~18 AI lines/min max is the designed ceiling.
+      if (this.pending.length >= config.commentaryBatchSize || inn.complete || card.matchComplete) {
         void this.flush();
       } else if (!this.timer) {
         this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, config.commentaryBatchMaxWaitMs);
@@ -170,7 +180,7 @@ export class CommentaryService {
     if (this.flushing || !this.pending.length) return;
     this.flushing = true;
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-    const batch = this.pending.splice(0, this.pending.length);
+    const batch = this.pending.splice(0, config.commentaryBatchSize);
     try {
       let lines = new Map<number, string>();
       if (this.llm && this.hasWatchers()) {
@@ -183,34 +193,56 @@ export class CommentaryService {
             over: ball.over, innings: ball.innings, teamScore: inn?.runs, wicketsDown: inn?.wickets,
           };
         });
+        this.diag.batches += 1;
+        this.diag.ballsInBatches += batch.length;
         const out = await this.llm.complete(
-          'Write ONE short cricket commentary line (max 25 words) per ball, using ONLY that ball\'s labelled facts. ' +
-          'Do not invent numbers, names or events. Reply ONLY JSON array: [{"ballSeq":1,"line":"..."}].',
+          'Write ONE cricket commentary line per ball, MAX 20 words, using ONLY that ball\'s labelled facts. ' +
+          'STRICT RULES (lines breaking them are discarded): ' +
+          '(1) NEVER use number words: no one/two/three/four/five/six/seven/eight/nine/ten/eleven/twelve/single/couple. ' +
+          'Say "boundary" not "four", "maximum" not "six", "dot ball" not "no run" wording with numbers. ' +
+          '(2) Digits ONLY if exactly equal to that ball\'s batterRuns, teamScore or wicketsDown facts; safest is no digits at all. ' +
+          '(3) Name ONLY the striker or bowler from that ball\'s facts; never the nonStriker or anyone else. ' +
+          '(4) No invented events, shots, fielders, crowd or weather. ' +
+          'Acceptable shape examples (placeholders, copy the shape not the words): ' +
+          '"<striker> drives <bowler> to the boundary." / "<bowler> beats <striker> outside off, dot ball." / ' +
+          '"<striker> works <bowler> into the gap and crosses." ' +
+          'Reply ONLY a JSON array, one object per ball: [{"ballSeq":1,"line":"..."}].',
           JSON.stringify({ balls: facts }),
-          8000, 'commentary',
+          8000, 'commentary', 700,
         );
-        if (out) {
+        if (!out) {
+          this.diag.llmNullBatches += 1; // budget skip / 429 cooldown / timeout
+        } else {
           try {
-            const parsed = JSON.parse(out.replace(/```json|```/g, '').trim());
-            if (Array.isArray(parsed)) {
-              for (const item of parsed) {
-                if (typeof item?.ballSeq === 'number' && typeof item?.line === 'string') lines.set(item.ballSeq, item.line);
-              }
+            const cleaned = out.replace(/```json|```/g, '').trim();
+            const start = cleaned.indexOf('['); const end = cleaned.lastIndexOf(']');
+            const parsed = JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned);
+            if (!Array.isArray(parsed)) throw new Error('not array');
+            for (const item of parsed) {
+              if (typeof item?.ballSeq === 'number' && typeof item?.line === 'string') lines.set(item.ballSeq, item.line);
             }
-          } catch { lines = new Map(); }
+            this.diag.linesReceived += lines.size;
+          } catch { this.diag.parseFailures += 1; lines = new Map(); }
         }
       }
       // Only validated AI lines replace the template already shown;
       // invalid/missing lines leave the template in place (no re-emit).
+      let validated = 0, rejected = 0, missing = 0;
       for (const { ball, card } of batch) {
         const line = lines.get(ball.seq);
-        if (line && validateCommentary(line, ball, card)) {
+        if (!line) { missing += 1; continue; }
+        if (validateCommentary(line, ball, card)) {
+          validated += 1;
           this.emit(ball, line.trim(), 'llm');
-        }
+        } else rejected += 1;
       }
+      this.diag.linesValidated += validated;
+      this.diag.linesRejected += rejected;
+      this.diag.linesMissing += missing;
+      console.log(JSON.stringify({ event: 'commentary_batch', balls: batch.length, linesReceived: lines.size, validated, rejected, missing, diag: { ...this.diag } }));
     } finally {
       this.flushing = false;
-      if (this.pending.length) void this.flush();
+      if (this.pending.length >= config.commentaryBatchSize) void this.flush();
     }
   }
 }

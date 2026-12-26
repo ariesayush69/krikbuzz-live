@@ -244,7 +244,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
         id: MATCH_ID, teamA: card?.teamA, teamB: card?.teamB, status: 'live',
         cycle: service.cycle, lastSeq: service.lastSeq,
         scorecard: card, predictionWindow: card?.predictionWindow,
-        commentaryStats: service.commentary.stats, llmStats: { ...llmStats },
+        commentaryStats: service.commentary.stats, llmStats: { ...llmStats, commentaryDiag: { ...service.commentary.diag } },
       }],
     });
   });

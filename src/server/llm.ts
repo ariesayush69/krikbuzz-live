@@ -6,7 +6,7 @@ import { config } from './config.js';
 export type LlmPurpose = 'commentary' | 'ask' | 'moderation';
 export interface LlmProvider {
   readonly name: string;
-  complete(system: string, user: string, timeoutMs?: number, purpose?: LlmPurpose): Promise<string | null>;
+  complete(system: string, user: string, timeoutMs?: number, purpose?: LlmPurpose, maxTokens?: number): Promise<string | null>;
 }
 
 class FetchLlm implements LlmProvider {
@@ -16,7 +16,7 @@ class FetchLlm implements LlmProvider {
     this.name = provider;
     this.model = model;
   }
-  async complete(system: string, user: string, timeoutMs = 4000): Promise<string | null> {
+  async complete(system: string, user: string, timeoutMs = 4000, _purpose?: LlmPurpose, maxTokens = 200): Promise<string | null> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -25,7 +25,7 @@ class FetchLlm implements LlmProvider {
           method: 'POST', signal: ctrl.signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.apiKey}` },
           body: JSON.stringify({
-            model: this.model, temperature: 0.4, max_tokens: 200,
+            model: this.model, temperature: 0.4, max_tokens: maxTokens,
             messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
           }),
         });
@@ -41,7 +41,7 @@ class FetchLlm implements LlmProvider {
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: system }] },
           contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: { temperature: 0.4, maxOutputTokens: 200 },
+          generationConfig: { temperature: 0.4, maxOutputTokens: maxTokens },
         }),
       });
       if (res.status === 429) { onRateLimited(); return null; }
@@ -109,9 +109,9 @@ export function createLlm(): LlmProvider | null {
   const inner = new FetchLlm(provider, apiKey, model);
   return {
     name: inner.name,
-    async complete(system, user, timeoutMs, purpose = 'commentary') {
+    async complete(system, user, timeoutMs, purpose = 'commentary', maxTokens) {
       if (!budgetAllows(purpose)) return null;
-      return inner.complete(system, user, timeoutMs);
+      return inner.complete(system, user, timeoutMs, purpose, maxTokens);
     },
   };
 }

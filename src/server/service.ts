@@ -217,7 +217,7 @@ export class MatchService {
       scorecard: this.scorecard,
       recentBalls: this.cycleBalls.slice(-30),
       leaderboard: this.leaderboardCache.slice(0, 20),
-      commentaryStats: this.commentary.stats, llmStats: { ...llmStats },
+      commentaryStats: this.commentary.stats, llmStats: { ...llmStats, commentaryDiag: { ...this.commentary.diag } },
     };
   }
 
