@@ -78,8 +78,27 @@ export class MatchService {
   get commentaryQueueDepth() { return this.commentaryQueue.size; }
   get pendingPredictionInserts() { return this.predictionInserts.size; }
   private persistedCycle = 1;
+  // ---- Idle/retention state (free-tier survival) ----
+  // Viewer = WS client connected OR matches/balls API hit. Health ping is
+  // NOT a viewer. Simulator runs while viewed + IDLE_GRACE_MS after the
+  // last viewer, then pauses DB writes so Neon can scale to zero. A new
+  // viewer wakes it immediately (ball within 3s, then normal cadence).
+  private readonly idleGraceMs: number;
+  private readonly ballRetention: number;
+  private readonly chatRetention: number;
+  private wsViewers = 0;
+  private lastViewerAt = Date.now(); // boot counts as activity: grace from start
+  simulatorPaused = false;
+  private wakeSimulator: (() => void) | null = null;
+  /** Oldest ball seq still stored (retention floor); 0 = nothing deleted. */
+  retainedFromSeq = 0;
+  private retentionRunning = false;
 
-  constructor(private prisma: PrismaClient, private bus: Bus, llm: LlmProvider | null) {
+  constructor(private prisma: PrismaClient, private bus: Bus, llm: LlmProvider | null,
+    opts: { idleGraceMs?: number; ballRetention?: number; chatRetention?: number } = {}) {
+    this.idleGraceMs = opts.idleGraceMs ?? config.idleGraceMs;
+    this.ballRetention = opts.ballRetention ?? config.ballRetention;
+    this.chatRetention = opts.chatRetention ?? config.chatRetention;
     this.commentary = new CommentaryService(
       llm,
       async (seq, text, source) => {
@@ -134,11 +153,17 @@ export class MatchService {
     // Catch up any overs that completed while the server was down.
     if (this.pendingPredictions > 0) await this.scoreCompletedOvers();
     // Commentary source counts survive restarts (seeded from stored lines).
+    const matchRow = await this.prisma.match.findUnique({ where: { id: MATCH_ID }, select: { retiredLlm: true, retiredTemplate: true } }).catch(() => null);
+    this.commentary.stats.llm = matchRow?.retiredLlm ?? 0;
+    this.commentary.stats.template = matchRow?.retiredTemplate ?? 0;
     const grouped = await this.prisma.ball.groupBy({ by: ['commentarySource'], where: { matchId: MATCH_ID, commentary: { not: null } }, _count: true }).catch(() => []);
     for (const g of grouped) {
-      if (g.commentarySource === 'llm') this.commentary.stats.llm = g._count;
-      if (g.commentarySource === 'template') this.commentary.stats.template = g._count;
+      if (g.commentarySource === 'llm') this.commentary.stats.llm += g._count;
+      if (g.commentarySource === 'template') this.commentary.stats.template += g._count;
     }
+    // Enforce retention once at boot (after scoring catch-up above, so no
+    // unscored over loses its balls). Fire-and-forget: never delays boot.
+    void this.runRetention().catch(() => undefined);
   }
 
   /** Boot rebuild: current cycle only (indexed), never a full-history scan.
@@ -147,7 +172,11 @@ export class MatchService {
     const match = await this.prisma.match.findUnique({ where: { id: MATCH_ID } });
     this.cycle = match?.currentCycle ?? 1;
     const maxBall = await this.prisma.ball.findFirst({ where: { matchId: MATCH_ID }, orderBy: { seq: 'desc' }, select: { seq: true, cycle: true } });
-    this.lastSeq = maxBall?.seq ?? 0;
+    // seq never resets: persisted high-water mark wins if retention (or
+    // anything else) removed the newest rows.
+    this.lastSeq = Math.max(maxBall?.seq ?? 0, match?.lastSeq ?? 0);
+    const minBall = await this.prisma.ball.findFirst({ where: { matchId: MATCH_ID }, orderBy: { seq: 'asc' }, select: { seq: true } });
+    this.retainedFromSeq = minBall?.seq ?? 0;
     if (maxBall && maxBall.cycle > this.cycle) this.cycle = maxBall.cycle;
     const rows = await this.prisma.ball.findMany({
       where: { matchId: MATCH_ID, cycle: this.cycle },
@@ -450,16 +479,116 @@ export class MatchService {
     };
   }
 
-  /** Simulator loop: one ball every 2.0-2.5s, forever, resuming immediately
-   *  on boot. Only the lock holder simulates (Redis or DB lock). */
+  /** A viewer arrived (WS connect or matches/balls API). Wakes a paused
+   *  simulator immediately so the next ball lands within 3s. */
+  noteViewer() {
+    this.lastViewerAt = Date.now();
+    if (this.simulatorPaused) this.wakeSimulator?.();
+  }
+
+  setWsViewers(count: number) {
+    this.wsViewers = count;
+    if (count > 0) this.noteViewer();
+    else this.lastViewerAt = Date.now(); // grace runs from last viewer leaving
+  }
+
+  isIdle(now = Date.now()): boolean {
+    return this.wsViewers === 0 && now - this.lastViewerAt >= this.idleGraceMs;
+  }
+
+  /** Retention: keep the last `ballRetention` balls; delete older ones in
+   *  batches. Never deletes: current-cycle balls (scorecard rebuild),
+   *  balls of cycles with unscored predictions, predictions, users or
+   *  leaderboard data. Commentary lives on the ball row and goes with it;
+   *  its counts move to retired counters so AI totals never shrink.
+   *  Chat is capped at the last `chatRetention` messages. */
+  async runRetention(): Promise<{ ballsDeleted: number; chatDeleted: number }> {
+    if (this.retentionRunning) return { ballsDeleted: 0, chatDeleted: 0 };
+    this.retentionRunning = true;
+    let ballsDeleted = 0; let chatDeleted = 0;
+    try {
+      const cutoff = this.lastSeq - this.ballRetention;
+      if (cutoff > 0) {
+        const unscored = await this.prisma.prediction.findMany({
+          where: { matchId: MATCH_ID, scored: false }, select: { cycle: true }, distinct: ['cycle'],
+        }).catch(() => []);
+        const protectedCycles = [...new Set([this.cycle, ...unscored.map((r) => r.cycle)])];
+        for (let batch = 0; batch < 20; batch++) {
+          const rows = await this.prisma.ball.findMany({
+            where: { matchId: MATCH_ID, seq: { lte: cutoff }, cycle: { notIn: protectedCycles } },
+            orderBy: { seq: 'asc' }, take: 1000,
+            select: { id: true, seq: true, commentary: true, commentarySource: true },
+          });
+          if (!rows.length) break;
+          const retiredLlm = rows.filter((r) => r.commentary && r.commentarySource === 'llm').length;
+          const retiredTemplate = rows.filter((r) => r.commentary && r.commentarySource === 'template').length;
+          const deleted = await this.prisma.ball.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
+          ballsDeleted += deleted.count;
+          this.retainedFromSeq = Math.max(this.retainedFromSeq, rows[rows.length - 1].seq + 1);
+          await this.prisma.match.update({
+            where: { id: MATCH_ID },
+            data: {
+              lastSeq: this.lastSeq,
+              retiredLlm: { increment: retiredLlm },
+              retiredTemplate: { increment: retiredTemplate },
+            },
+          }).catch(() => undefined);
+          if (rows.length < 1000) break;
+        }
+      }
+      const chatCount = await this.prisma.chatMessage.count({ where: { matchId: MATCH_ID } }).catch(() => 0);
+      if (chatCount > this.chatRetention) {
+        const excess = await this.prisma.chatMessage.findMany({
+          where: { matchId: MATCH_ID }, orderBy: { createdAt: 'asc' },
+          take: chatCount - this.chatRetention, select: { id: true },
+        });
+        const deleted = await this.prisma.chatMessage.deleteMany({ where: { id: { in: excess.map((r) => r.id) } } });
+        chatDeleted = deleted.count;
+      }
+      if (ballsDeleted || chatDeleted) {
+        console.log(JSON.stringify({ event: 'retention', ballsDeleted, chatDeleted, retainedFromSeq: this.retainedFromSeq, lastSeq: this.lastSeq }));
+      }
+    } finally {
+      this.retentionRunning = false;
+    }
+    return { ballsDeleted, chatDeleted };
+  }
+
+  /** Simulator loop: one ball every 2.0-2.5s while viewed (plus grace),
+   *  paused with zero DB writes when idle so Neon can sleep. Only the
+   *  lock holder simulates (Redis or DB lock). */
   startSimulator(ownerId: string) {
     let stopped = false;
+    let timer: NodeJS.Timeout | null = null;
+    const schedule = (ms: number) => {
+      if (stopped) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; void tick(); }, ms);
+      timer.unref?.();
+    };
     const tick = async () => {
       if (stopped) return;
+      if (this.isIdle()) {
+        if (!this.simulatorPaused) {
+          this.simulatorPaused = true;
+          console.log(JSON.stringify({ event: 'simulator_paused_idle', lastSeq: this.lastSeq, graceMs: this.idleGraceMs }));
+        }
+        schedule(Math.min(30000, Math.max(250, this.idleGraceMs)));
+        return;
+      }
+      if (this.simulatorPaused) {
+        this.simulatorPaused = false;
+        console.log(JSON.stringify({ event: 'simulator_woke', lastSeq: this.lastSeq }));
+      }
       const started = Date.now();
       try {
         const holds = await this.bus.acquireLock(`simulator:${MATCH_ID}`, ownerId, 10000).catch(() => true);
-        if (holds) await this.advanceBall();
+        if (holds) {
+          const ball = await this.advanceBall();
+          // Retention every ~500 balls (~21 min viewed): rare, batched,
+          // off the ball path.
+          if (ball.seq % 500 === 0) void this.runRetention().catch(() => undefined);
+        }
       } catch (err) {
         console.error('[simulator] tick failed, will retry:', err instanceof Error ? err.message : err);
       }
@@ -467,10 +596,17 @@ export class MatchService {
       this.lastSimulatorTickMs = tickMs;
       if (tickMs > 500) console.warn(JSON.stringify({ event: 'slow_simulator_tick', ms: tickMs, seq: this.lastSeq }));
       const base = config.simulatorIntervalMs; const interval = base < 1000 ? base : base - 500 + Math.random() * 500; // 2.0-2.5s at default 2500
-      const wait = Math.max(50, interval - (Date.now() - started));
-      setTimeout(tick, wait);
+      let wait = Math.max(50, interval - (Date.now() - started));
+      // No WS viewers: wake at grace expiry to pause promptly instead of
+      // bowling one more ball after the grace has already run out.
+      if (this.wsViewers === 0) {
+        wait = Math.min(wait, Math.max(50, this.lastViewerAt + this.idleGraceMs - Date.now()));
+      }
+      schedule(wait);
     };
+    // Wake = cancel the idle sleep and tick NOW (ball within 3s).
+    this.wakeSimulator = () => { if (!stopped) { if (timer) clearTimeout(timer); timer = null; void tick(); } };
     void tick();
-    return () => { stopped = true; };
+    return () => { stopped = true; if (timer) clearTimeout(timer); this.wakeSimulator = null; };
   }
 }

@@ -238,6 +238,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
 
   // ---- Matches & balls (M2) ----
   app.get('/api/matches', (_req, res) => {
+    service.noteViewer(); // API viewer: wakes paused simulator (ball <3s)
     const card = service.scorecard;
     res.json({
       matches: [{
@@ -251,6 +252,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
 
   app.get('/api/matches/:id/balls', async (req, res) => {
     if (!matchOr404(req, res)) return;
+    service.noteViewer();
     const sinceRaw = req.query.since;
     const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
     if (!Number.isFinite(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative number' });
@@ -260,7 +262,10 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
       where: { matchId: MATCH_ID, seq: { gt: Math.floor(since) } },
       orderBy: { seq: 'asc' }, take: 2000,
     });
-    return res.json({ balls: rows.map(ballToDTO) });
+    // since older than retention: return what is retained (no error) and
+    // say so; clients resync from the snapshot/current scorecard.
+    const truncated = service.retainedFromSeq > 0 && Math.floor(since) < service.retainedFromSeq - 1;
+    return res.json({ balls: rows.map(ballToDTO), truncated, oldestSeq: service.retainedFromSeq || null, lastSeq: service.lastSeq });
   });
 
   // ---- Predictions & leaderboard (M4) ----

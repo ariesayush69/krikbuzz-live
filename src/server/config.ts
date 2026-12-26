@@ -31,4 +31,10 @@ export const config = {
   commentaryBatchSize: num(process.env.COMMENTARY_BATCH_SIZE, 6),
   commentaryBatchMaxWaitMs: num(process.env.COMMENTARY_BATCH_MAX_WAIT_MS, 45000), // long-stop only; full 6-ball batches flush first
   simulatorIntervalMs: num(process.env.SIMULATOR_INTERVAL_MS, 2500),
+  // Idle/retention (free-tier survival to 31 Jan): simulator pauses DB
+  // writes after this long with no viewer so Neon can scale to zero;
+  // only the last BALL_RETENTION balls are kept (seq never resets).
+  idleGraceMs: num(process.env.IDLE_GRACE_MS, 600000),
+  ballRetention: num(process.env.BALL_RETENTION, 20000),
+  chatRetention: num(process.env.CHAT_RETENTION, 500),
 };

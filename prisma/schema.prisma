@@ -25,6 +25,9 @@ model Match {
   teamB         String
   status        String       @default("live")
   currentCycle  Int          @default(1)
+  lastSeq       Int          @default(0)
+  retiredLlm    Int          @default(0)
+  retiredTemplate Int        @default(0)
   lockOwner     String?
   lockExpiresAt DateTime?
   createdAt     DateTime     @default(now())
