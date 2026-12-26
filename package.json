@@ -14,12 +14,13 @@
     "db:generate:prod": "prisma generate --schema prisma/schema.prisma",
     "db:push:local": "prisma db push --schema prisma/schema.sqlite.prisma",
     "db:migrate:prod": "prisma migrate deploy --schema prisma/schema.prisma",
-    "build": "node scripts/generate-prisma.mjs && vite build && tsc -p tsconfig.server.json",
+    "build": "node scripts/generate-icons.mjs && node scripts/generate-prisma.mjs && vite build && tsc -p tsconfig.server.json",
     "build:prod": "DB_PROVIDER=postgresql npm run build",
     "start": "node dist/server/index.js",
     "start:prod": "prisma migrate deploy --schema prisma/schema.prisma && node dist/server/index.js",
     "test": "vitest run",
-    "load-test": "tsx scripts/load-test.ts"
+    "load-test": "tsx scripts/load-test.ts",
+    "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",

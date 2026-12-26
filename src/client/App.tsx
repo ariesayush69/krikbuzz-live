@@ -41,19 +41,31 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const [offlineAt, setOfflineAt] = useState<string | null>(null); // PWA: cached scorecard timestamp
   const [user, setUser] = useState<User | null>(() => { try { return JSON.parse(localStorage.getItem('kb_user') || 'null'); } catch { return null; } });
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('kb_token'));
   const lastSeq = useRef(0);
 
-  // Initial data
+  // Initial data (service worker serves the last snapshot offline, marked
+  // with x-kb-cached-at so we can label it honestly).
   useEffect(() => {
-    api('/api/matches').then((d) => {
+    fetch('/api/matches').then(async (res) => {
+      const cachedAt = res.headers.get('x-kb-cached-at');
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `Request failed (${res.status})`);
       const m = d.matches[0];
       setCard(m.scorecard); setStats(m.commentaryStats);
       lastSeq.current = m.lastSeq;
+      if (cachedAt && !navigator.onLine) setOfflineAt(cachedAt);
     }).catch((e) => setLoadError(e.message));
+    const onOffline = () => setOfflineAt((prev) => prev ?? new Date().toISOString());
+    const onOnline = () => setOfflineAt(null);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    if (!navigator.onLine) onOffline();
     api('/api/matches/demo/leaderboard').then((d) => setLeaderboard(d.leaderboard)).catch(() => undefined);
     api('/api/matches/demo/chat').then((d) => setChat(d.messages)).catch(() => undefined);
+    return () => { window.removeEventListener('offline', onOffline); window.removeEventListener('online', onOnline); };
   }, []);
 
   // WebSocket with exponential backoff + jitter, last-seq resume, dedupe.
@@ -152,6 +164,11 @@ export default function App() {
         </div>
       )}
       {loadError && <div role="alert" className="bg-ballred px-4 py-2 text-center text-sm text-white">{loadError}</div>}
+      {offlineAt && (
+        <div role="status" className="bg-white/15 px-4 py-2 text-center text-sm font-semibold text-cream">
+          Offline — showing last scorecard, last updated {new Date(offlineAt).toLocaleTimeString()}. Live updates resume when you reconnect.
+        </div>
+      )}
 
       {/* Sticky scoreboard */}
       <section aria-label="Scoreboard" className="sticky top-0 z-20 border-b border-flood/30 bg-pitch2/95 backdrop-blur">

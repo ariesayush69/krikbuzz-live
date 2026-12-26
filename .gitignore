@@ -5,3 +5,6 @@ dist/
 *.db-journal
 coverage/
 .DS_Store
+
+# PWA icons are generated at build time (scripts/generate-icons.mjs)
+src/client/public/icons/

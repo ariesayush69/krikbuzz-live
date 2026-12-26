@@ -421,7 +421,16 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   const clientDir = [path.join(here, '../client'), path.join(process.cwd(), 'dist/client')]
     .find((d) => fs.existsSync(path.join(d, 'index.html')));
   if (clientDir) {
-    app.use(express.static(clientDir, { maxAge: '1h', index: false }));
+    app.use(express.static(clientDir, {
+      maxAge: '1h',
+      index: false,
+      setHeaders: (res, filePath) => {
+        // PWA: correct manifest type; the service worker must never be
+        // cached by the browser HTTP cache or updates would stall.
+        if (filePath.endsWith('.webmanifest')) res.setHeader('Content-Type', 'application/manifest+json');
+        if (filePath.endsWith('sw.js')) res.setHeader('Cache-Control', 'no-cache');
+      },
+    }));
     app.get('/', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
     app.get('/*splat', (_req, res) => res.sendFile(path.join(clientDir, 'index.html')));
   }
