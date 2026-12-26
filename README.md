@@ -5,7 +5,8 @@ fan chat and "ask the match". A demo T20 match (invented teams: Neem City
 Strikers v Riverbend Royals) is **always live** — one ball every 2.0–2.5
 seconds, looping forever, `seq` never resets.
 
-**Live URL:** https://krikbuzz-live-9t8k.onrender.com (Render Free, Singapore).
+**Live URL:** https://krikbuzz-live-9t8k.onrender.com (Render Free, Singapore;
+PostgreSQL on Supabase Free, Singapore). Code is frozen — no new features.
 
 Stack: TypeScript strict, Node + Express + `ws` + Zod, Prisma, React + Vite +
 Tailwind, one service serving API + `/ws` + built frontend. Redis optional
@@ -64,8 +65,8 @@ Load test reports missed balls and p50/p95/max latency from server timestamp.
    `?pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10`
    (`pgbouncer=true` is required for Prisma through the pooler; keep the
    pool small; the timeouts bound queueing instead of stalling). Copy the
-   **direct** string (port 5432) → `DIRECT_URL` (migrations, no pgbouncer
-   params). An empty database is fine: `prisma migrate deploy` creates the
+   **Session pooler** string (port 5432) → `DIRECT_URL` (migrations, no
+   pgbouncer params; do not use the IPv6-only "Direct connection" string). An empty database is fine: `prisma migrate deploy` creates the
    tables at start, and the app seeds the demo match, the admin (from
    `ADMIN_EMAIL`/`ADMIN_PASSWORD`) and the test fan on first boot.
 2. **Gemini**: create a free API key in Google AI Studio. It goes **only**
@@ -155,6 +156,12 @@ outlier is attributable. Load test from a clean vantage point: GitHub Actions �
 
 ## LLM budget + fallbacks
 
+**Every ball immediately gets a template commentary line** — the feed is
+never blank and never waits for AI. **An AI line replaces that template
+only within the free-tier budget caps below** (and only after grounded
+validation); most balls keep their template line, by design. The caps are
+deliberately not raised.
+
 Global caps (`LLM_RPM_LIMIT=10`, `LLM_DAILY_LIMIT=450`) sit above per-feature
 caps (commentary 6/min + 300/day, ask 5/min + 150/day, moderation 5/min +
 100/day). Ask + moderation have priority: commentary only spends global
@@ -188,8 +195,8 @@ blocklist moderation fully work.
 ## Environment variables
 
 See `.env.example` (names only, no values for secrets). Production set:
-`NODE_ENV=production`, `DATABASE_URL` (Supabase pooled), `DIRECT_URL`
-(Supabase direct), `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`,
+`NODE_ENV=production`, `DATABASE_URL` (Supabase Transaction pooler, 6543), `DIRECT_URL`
+(Supabase Session pooler, 5432), `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GEMINI_API_KEY`,
 `GEMINI_MODEL=gemini-3.5-flash-lite`, the `LLM_*` / `*_LLM_*` budget vars
 above, `REDIS_URL` (optional, empty = in-memory), `SIMULATOR_INTERVAL_MS=2500`.
 `PORT` is provided by Render.
@@ -246,15 +253,18 @@ simulate) and other API GETs are never cached. `sw.js` is served
 |---|---|---|---|
 | M1 | Auth + roles | ✅ | Argon2id (m=19 MiB, t=2, p=1, async, max 2 concurrent; legacy scrypt/bcrypt verify + background rehash). Live signup 407 ms, login 379 ms, pre-restart user login 833 ms; signup always `fan`, fan simulate 403, duplicate email 409 |
 | M2 | Simulator | ✅ | `demo` always live, ball every ~2.5 s, `seq` never resets across loops/restarts; wide/no-ball `legal=false` verified live (11 extras in 300 balls, none counted as legal) |
-| M3 | Realtime + reconnect | ✅ | 50 WS clients × 120 s live: 50/50 connected, 0 missed balls, p95 latency <400 ms (max 357 ms). Reconnect with `since=<seq>` replays missed balls in order, no duplicates (also `tests/reconnect.test.ts`) |
+| M3 | Realtime + reconnect | ✅ | On Supabase (26 Dec evening): 50 WS clients × 120 s live: 50/50 connected, 0 missed balls, latency p50 303 ms / p95 338 ms / max 354 ms. Reconnect with `since=<seq>` replays missed balls in order, no duplicates (also `tests/reconnect.test.ts`) |
 | M4 | Predictions + leaderboard | ✅ | Duplicate same-over prediction 409, prediction after the over starts 409 (locked), adjacent-bucket 3 points observed live (10 exact / 3 adjacent / 0), leaderboard + WS updates |
 | M5 | Fan chat | ✅ | 6th message inside 10 s → 429 live; abusive message 422 and never broadcast; blocklist applies even if the LLM classifier is down |
-| M6 | AI commentary + Ask | ✅ | Per-ball commentary (one AI attempt per ball only while ≥1 client watches, template instantly then validated AI line replaces it; budget-capped, zero Gemini 429s observed live). Ask answers from match data only, out-of-scope refused |
+| M6 | AI commentary + Ask | ✅ | Every ball gets an immediate template line; an AI line replaces it only within free-tier caps (commentary 6/min + 300/day, ask/moderation priority, 429 → 60 s cooldown, watcher-only spend, zero Gemini 429s observed live). Ask answers from match data only, out-of-scope refused |
 | M7 | UI | ✅ | Mobile-first match centre, sticky scoreboard, predict/leaderboard/chat/ask, loading/empty/error + reconnecting states, keyboard/focus/labels/`aria-live` |
-| Bonus | PWA offline scorecard | ✅ | Manifest + icons + service worker; last scorecard shown offline with an "Offline — last updated" label |
+| Bonus | PWA offline scorecard | ✅ | Manifest + icons + service worker, all 200 with correct content types live (`application/manifest+json`, `text/javascript`, `image/png`); last scorecard shown offline with an "Offline — last updated" label |
 | Bonus | G1 two instances (Redis) | ⏳ not yet | Redis pub/sub/lock/rate-limit code path exists behind `REDIS_URL`; not deployed as two live instances |
 | Bonus | G2 AI innings summary, web push, voice Ask | ⏳ not yet | Not built — core first, per plan |
 
-Tests: `npm test` — 50 passed (unit + contract + reconnect + PWA). During the
-50-client load test, concurrent signup/login stayed 425–1312 ms and ball
-delivery stayed under 1 s, so hashing never blocks broadcast.
+Tests: `npm test` — 55 passed (unit + contract + reconnect + PWA +
+retention/bootstrap). Supabase deploy went live 26 Dec evening on a fresh
+database (seq restarted from the empty DB, then never resets; test fan
+login verified live). During the 50-client load test on Supabase,
+concurrent signup/login stayed 372–1231 ms and ball delivery stayed under
+1 s, so hashing never blocks broadcast.

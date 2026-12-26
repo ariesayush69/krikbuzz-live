@@ -29,11 +29,14 @@ Three different walls, one per feature:
   by code (`validateCommentary` in `src/server/commentary.ts`): one short
   line, and every number, number word ("six", "four") and player name in the
   line must come from that ball's data. Fail any check and the line is thrown
-  away and replaced by a template built from the same data. The ball itself
-  is broadcast before commentary is even attempted, so AI can never delay or
-  corrupt the score. Budget caps, a zero-clients skip and a 429 cooldown mean
-  the free Gemini tier is never overspent; templates cover the rest, and the
-  llm/template counts are logged per line and shown in the UI.
+  away and the template line stands. **Every ball immediately gets a
+  template commentary line**, built from that ball's data and broadcast with
+  the ball itself, so AI can never delay or corrupt the score. **An AI line
+  replaces the template only within the free-tier budget caps**
+  (commentary 6/min + 300/day, ask/moderation priority, watcher-only spend,
+  429 → 60 s cooldown), so the free Gemini tier is never overspent and most
+  balls keep their template line by design. The llm/template counts are
+  logged per line and shown in the UI.
 - **Ask the match**: the LLM is not allowed to write the answer at all. It
   only picks one intent from a fixed list (score, top scorer, best bowler…)
   as JSON, which is validated with Zod (`src/server/ask.ts`). Code then reads
@@ -82,8 +85,15 @@ resumes from their last `seq` and replays exactly the balls they missed
 
 ## 5. Numbers we actually measured live (2026-12-26)
 
-- 50 WebSocket clients for 120 s against the live URL: all 50 connected,
-  **0 missed balls**, p95 ball latency under 400 ms (max 357 ms).
+- Database is Supabase Free (Singapore; Transaction pooler 6543 for the
+  app, Session pooler 5432 for migrations) behind Render Free (Singapore),
+  kept awake by a 5-minute UptimeRobot ping on `/api/health`. The Supabase
+  deploy went live on 26 Dec evening on a fresh database (seq restarted
+  from empty, test fan login verified live).
+- 50 WebSocket clients for 120 s against the live URL on Supabase: all 50
+  connected, **0 missed balls**, ball latency p50 303 ms / p95 338 ms /
+  max 354 ms — well under 1 s. PWA manifest, service worker and icons all
+  serve 200 with correct content types live.
 - Signup 407 ms, login 379 ms, a pre-restart user's login 833 ms — with
   Argon2id at the OWASP minimum (19 MiB, 2 iterations), hashed asynchronously
   so ball broadcast is never blocked; during the load test, concurrent

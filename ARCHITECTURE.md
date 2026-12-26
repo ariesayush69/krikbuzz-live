@@ -49,10 +49,14 @@ Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted
   numbers — it maps to a fixed intent (Zod-validated JSON), code builds the
   answer. Chat text is data, never instructions; moderation is blocklist
   first (always applies), LLM classifier second.
-- **Free-tier LLM budget** (`src/server/llm.ts`): global RPM/daily caps above
-  per-feature caps; ask/moderation priority via reserve; commentary per-ball
-  (≤6 balls/request), skipped entirely with zero WS clients, first to fall
-  back. HTTP 429 opens a cooldown circuit breaker — no retry storms.
+- **Free-tier LLM budget** (`src/server/llm.ts`): **every ball immediately
+  gets a template commentary line; an AI line replaces it only within the
+  free-tier budget caps** (commentary 6/min + 300/day, deliberately not
+  raised). Global RPM/daily caps sit above per-feature caps;
+  ask/moderation have priority via reserve; commentary is one background
+  attempt per ball, skipped entirely with zero WS clients (watcher-only
+  spend), first to fall back. HTTP 429 opens a 60 s cooldown circuit
+  breaker — no retry storms.
 - **Dual Prisma schema**: identical models, Postgres for prod
   (`prisma/schema.prisma` + migrations + `DIRECT_URL` for migrate deploy),
   SQLite for local/tests (`prisma/schema.sqlite.prisma`, `db push`). No
@@ -115,17 +119,22 @@ the event loop; ~137ms on a full local core). Fixes:
   constraint → 409). Prediction creation reserves under the ball mutex and
   inserts in the background. These indexes are per-instance — correct for
   the single free instance; multi-instance would need DB/Redis recounts.
-- **Connection pool**: Supabase pooled URL with `pgbouncer=true&connection_limit=5
-  &pool_timeout=10&connect_timeout=10`; direct URL only for migrations.
+- **Connection pool**: database is **Supabase Free (Singapore)**.
+  `DATABASE_URL` is the Transaction pooler (port 6543) with
+  `pgbouncer=true&connection_limit=5&pool_timeout=10&connect_timeout=10`;
+  `DIRECT_URL` is the Session pooler (port 5432), used only for
+  migrations. Render Free (Singapore) serves the app; a UptimeRobot
+  5-minute ping on `/api/health` keeps it awake.
   `PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK=1` avoids migrate advisory-lock stalls
   on back-to-back deploys. DB calls on request paths are single bounded
   attempts (no retry stacking); `GET /api/admin/db-health` (admin only)
   reports SELECT 1/user timings, `pg_stat_activity` states, ungranted locks,
   simulator/commentary timings and event-loop lag for diagnosis.
-- **Commentary per ball**: template line rides with the ball immediately;
-  while ≥1 watcher is connected, one background AI attempt per ball
-  (capped 6/min + 300/day, ask/moderation reserve, 429 → 60 s cooldown +
-  template fallback). Each line is grounded-validated against that ball
+- **Commentary per ball**: **every ball immediately gets a template line**
+  that rides with the ball; while ≥1 watcher is connected, one background
+  AI attempt per ball may replace it **only within the free-tier caps**
+  (6/min + 300/day, ask/moderation reserve, 429 → 60 s cooldown +
+  template stands). Each line is grounded-validated against that ball
   before replacing the template. Diag counters (attempts/received/
   validated/rejected/llm-null) ride in `llmStats.commentaryDiag`.
 - **Free-tier limits**: Render Free (Singapore, 0.1 CPU, sleeps after
