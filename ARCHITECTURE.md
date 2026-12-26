@@ -10,7 +10,7 @@ Express app ── Hub (WS clients, replay buffer, heartbeat)
   │     ├─ simulator loop (2.0–2.5 s, lock holder only) ──► ball insert ──► publish
   │     ├─ prediction window + scoring (same mutex as ball recording)
   │     └─ CommentaryService (batched, budgeted, background queue)
-  ├─ Auth (native scrypt + JWT, role from DB with 60s cache)
+  ├─ Auth (argon2id m=19MiB,t=2,p=1 + JWT, role from DB with 60s cache)
   ├─ Chat (rate limit + blocklist/LLM moderation before broadcast)
   └─ Ask (LLM/keyword intent → code-built answer from match data)
   │
@@ -65,7 +65,7 @@ Gemini (optional) ── commentary lines, ask intent, chat classifier (budgeted
 
 ## Data model
 
-`User` (email unique, scrypt password hash — legacy bcrypt hashes still verify, role fan/admin) · `Match` (id `demo`,
+`User` (email unique, argon2id password hash — legacy scrypt/bcrypt hashes still verify, role fan/admin) · `Match` (id `demo`,
 teams, currentCycle, lock fields) · `Ball` (matchId+seq unique, cycle,
 innings, over, ball, legal, striker/non-striker/bowler, batterRuns, extras,
 extraType, runs, wicket details, commentary + source, timestamp) ·
@@ -89,9 +89,12 @@ scored) · `ChatMessage` (match, user, name snapshot, text).
 Measured live: one signup took 31.4s with pure-JS bcryptjs (cost 10 blocks
 the event loop; ~137ms on a full local core). Fixes:
 
-- **Passwords**: native `crypto.scrypt` (threadpool, async), N=8192 r=8 p=1
-  (~28ms locally, ~8 MiB). Self-describing format; legacy bcrypt hashes
-  still verify. Admin seed hashes only when creating the admin, not per boot.
+- **Passwords**: argon2id (OWASP minimum m=19456 KiB, t=2, p=1) via
+  `@node-rs/argon2` prebuilt native binary, async off the event loop,
+  max 2 concurrent hash/verify ops (19 MiB each) so auth bursts cannot
+  starve broadcast. Hash ~39ms / verify ~27ms locally. Legacy scrypt
+  (N=8192/4096) and bcrypt hashes still verify and rehash to argon2id
+  in the background on login. Admin seed hashes only when creating.
 - **Queries per ball: 1** (the ball insert). Prediction scoring queries run
   only when predictions are pending *and* an over/innings just completed
   (pending count tracked in memory). Commentary persistence is one batched

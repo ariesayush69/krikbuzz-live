@@ -79,8 +79,11 @@ seconds). Copy the **direct** string → `DIRECT_URL` (migrations,
 
 ### Performance notes (0.1 CPU)
 
-Password hashing is native scrypt (N=8192, async threadpool; legacy bcrypt
-hashes still verify) — pure-JS bcrypt took 31.4s for one live signup.
+Password hashing is argon2id at the OWASP minimum (m=19 MiB, t=2, p=1)
+via @node-rs/argon2 (prebuilt native binary, async — never blocks the
+event loop or WebSocket broadcast; max 2 concurrent hash ops). Legacy
+scrypt and bcrypt hashes still verify and are rehashed to argon2id in
+the background on login — pure-JS bcrypt took 31.4s for one live signup.
 Per ball there is exactly **1 DB query** (the insert): prediction scoring
 only queries when predictions are pending and an over/innings completed, and
 commentary writes are batched into one UPDATE every ~5s. Broadcast
@@ -90,7 +93,7 @@ signup is one insert (unique constraint guards duplicates, no pre-check
 query), and predictions reserve under the ball mutex then insert in the
 background — measured live before this: signup 4.7s / login 4.4s /
 prediction 5.2s, almost all of it Prisma query-engine CPU on 0.1 CPU
-(scrypt itself is ~24ms on a full core, ~240ms throttled). DB-backed
+(argon2id hash ~39ms / verify ~27ms on a full local core). DB-backed
 requests can still stall if the Neon pooler/region is misconfigured
 (measured: in-memory endpoints ~0.5s while DB lookups took 37-132s —
 pool queueing behind `connection_limit=5`, a pooler reconnect, or Neon
