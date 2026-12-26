@@ -202,7 +202,7 @@ describe('ask intents', () => {
 describe('password hashing (scrypt + legacy bcrypt)', () => {
   it('hashes with self-describing scrypt format and verifies', async () => {
     const hash = await hashPassword('testpass123');
-    expect(hash.startsWith('scrypt$8192$8$1$')).toBe(true);
+    expect(hash.startsWith('scrypt$4096$8$1$')).toBe(true);
     expect(await verifyPassword('testpass123', hash)).toBe(true);
     expect(await verifyPassword('wrong-password', hash)).toBe(false);
   });
@@ -235,7 +235,10 @@ describe('moderation timeout + ask keyword-first', () => {
   it('ask: obvious intent answered by keywords with zero LLM calls', async () => {
     let calls = 0;
     const llm = { name: 'fake', complete: async () => { calls += 1; return '{"intent":"refuse"}'; } };
-    expect((await mapIntent('what is the current score?', llm as any)).intent).toBe('score');
+    const mapped = await mapIntent('what is the current score?', llm as any);
+    expect(mapped.intent).toBe('score');
+    expect(mapped.keywordHit).toBe(true);
+    expect(mapped.llmMs).toBe(0);
     expect((await mapIntent('who is the top scorer?', llm as any)).intent).toBe('top_scorer');
     expect(calls).toBe(0);
     // Refusals preserved, still no LLM.

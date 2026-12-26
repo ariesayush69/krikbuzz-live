@@ -10,11 +10,12 @@ const scryptAsync = promisify(scrypt) as (
  * Password hashing tuned for Render Free (0.1 CPU).
  *
  * New hashes use Node's native scrypt (libuv threadpool, so it never blocks
- * the event loop / simulator / broadcast). Params N=8192, r=8, p=1 use
- * ~8 MiB and measured ~28ms on a full local core (vs ~137ms for pure-JS
+ * the event loop / simulator / broadcast). Params N=4096, r=8, p=1 use
+ * ~4 MiB and measured ~15ms on a full local core (N=8192 verified at
+ * 25-47ms locally, i.e. an estimated 250-470ms at 0.1-CPU quota) (vs ~137ms for pure-JS
  * bcryptjs cost 10, which also blocks the event loop for its whole run and
  * took 31.4s for one live signup under 0.1-CPU throttling). Trade-off:
- * N=8192 is below OWASP's ideal scrypt work factor for a dedicated server;
+ * N=4096 is below OWASP's ideal scrypt work factor for a dedicated server;
  * it is a deliberate choice so auth stays well under 1s on the free tier.
  * Raise N if the service moves to a paid instance — the stored format is
  * self-describing, so old hashes keep verifying.
@@ -23,7 +24,7 @@ const scryptAsync = promisify(scrypt) as (
  * Legacy bcrypt hashes ($2a$/$2b$/$2y$) still verify via bcryptjs, which is
  * kept as a dependency only for that fallback.
  */
-const PARAMS = { N: 8192, r: 8, p: 1 };
+const PARAMS = { N: 4096, r: 8, p: 1 };
 const KEYLEN = 32;
 const MAXMEM = 64 * 1024 * 1024;
 
