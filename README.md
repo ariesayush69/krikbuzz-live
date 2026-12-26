@@ -40,8 +40,8 @@ Signup always creates a `fan`; only the seeded admin can simulate.
 
 For judges/reviewers to try predictions and chat without signing up:
 
-- Email: `TEST_FAN_EMAIL` — **to be filled in before submission**
-- Password: `TEST_FAN_PASSWORD` — **to be filled in before submission**
+- Email: `testfan@krikbuzz.live`
+- Password: `TestFan@2026`
 
 (This is a throwaway fan account only — no admin rights. The admin password
 is never published here or anywhere in the repo.)
@@ -126,6 +126,24 @@ outlier is attributable. Load test from a clean vantage point: GitHub Actions �
 - Neon Free autosuspend is fine while the app is awake (ball writes every
   ~2.5 s keep it active). DB writes retry with backoff so a cold DB does not
   kill the simulator; gaps over 3 s are logged.
+- **Idle pause + retention (runs unattended to 31 Jan on free tiers).**
+  Always-on ball writes would keep Neon awake 24×7: 0.25 CU × 24 h =
+  6 CU-hours/day, i.e. 186 CU-hours in January against the 100 CU-hour
+  free limit — compute would run out around 17 Jan. Instead the simulator
+  runs while someone is viewing (WebSocket client, or matches/balls API
+  hit; the health ping does **not** count) and for 10 minutes after the
+  last viewer (`IDLE_GRACE_MS=600000`), then pauses DB writes so Neon can
+  scale to zero. A new viewer wakes it immediately — next ball within
+  3 s, then the normal 2.0–2.5 s cadence; `seq` continues, never resets.
+  At ~4 viewing-hours/day January compute is ~31 CU-hours, inside the
+  limit. Storage is capped too: only the last 20,000 balls are kept
+  (`BALL_RETENTION=20000`, ~14 viewing-hours of replay; current-cycle and
+  unscored-prediction balls are never deleted, nor are predictions,
+  users or the leaderboard), and chat keeps the last 500 messages
+  (`CHAT_RETENTION=500`). Reconnect with a `since` older than retention
+  returns the retained balls + snapshot (REST adds `truncated: true`),
+  never an error. Commentary totals survive retention via retired
+  counters on the match row.
 - Bandwidth/egress: broadcast and snapshots are served from memory — no
   per-client DB query. DB is touched only for ball insert, capped reconnect
   replay (indexed `seq` query), auth, predictions, capped chat history
