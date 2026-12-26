@@ -78,25 +78,16 @@ export class MatchService {
   get commentaryQueueDepth() { return this.commentaryQueue.size; }
   get pendingPredictionInserts() { return this.predictionInserts.size; }
   private persistedCycle = 1;
-  // ---- Idle/retention state (free-tier survival) ----
-  // Viewer = WS client connected OR matches/balls API hit. Health ping is
-  // NOT a viewer. Simulator runs while viewed + IDLE_GRACE_MS after the
-  // last viewer, then pauses DB writes so Neon can scale to zero. A new
-  // viewer wakes it immediately (ball within 3s, then normal cadence).
-  private readonly idleGraceMs: number;
+  // Retention state: simulator runs 24x7; only the latest
+  // BALL_RETENTION balls are kept (see runRetention).
   private readonly ballRetention: number;
   private readonly chatRetention: number;
-  private wsViewers = 0;
-  private lastViewerAt = Date.now(); // boot counts as activity: grace from start
-  simulatorPaused = false;
-  private wakeSimulator: (() => void) | null = null;
   /** Oldest ball seq still stored (retention floor); 0 = nothing deleted. */
   retainedFromSeq = 0;
   private retentionRunning = false;
 
   constructor(private prisma: PrismaClient, private bus: Bus, llm: LlmProvider | null,
-    opts: { idleGraceMs?: number; ballRetention?: number; chatRetention?: number } = {}) {
-    this.idleGraceMs = opts.idleGraceMs ?? config.idleGraceMs;
+    opts: { ballRetention?: number; chatRetention?: number } = {}) {
     this.ballRetention = opts.ballRetention ?? config.ballRetention;
     this.chatRetention = opts.chatRetention ?? config.chatRetention;
     this.commentary = new CommentaryService(
@@ -128,6 +119,15 @@ export class MatchService {
       });
     } else if (existingAdmin.role !== 'admin') {
       await this.prisma.user.update({ where: { email: adminEmail }, data: { role: 'admin' } });
+    }
+    // Seed the public test fan (idempotent): create only if missing,
+    // never overwrite its password/role on later boots.
+    const testFanEmail = 'testfan@krikbuzz.live';
+    const existingFan = await this.prisma.user.findUnique({ where: { email: testFanEmail }, select: { id: true } });
+    if (!existingFan) {
+      await this.prisma.user.create({
+        data: { email: testFanEmail, name: 'Test Fan', passwordHash: await hashPassword('TestFan@2026'), role: 'fan' },
+      });
     }
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
@@ -250,7 +250,7 @@ export class MatchService {
     };
   }
 
-  /** Advance by one ball: save to DB first (with retry so a cold Neon never
+  /** Advance by one ball: save to DB first (with retry so a cold database never
    *  kills the loop), then publish in seq order from memory. */
   async advanceBall(): Promise<BallDTO> {
     return this.mutex.run(async () => {
@@ -430,7 +430,7 @@ export class MatchService {
    *  under the same mutex that records balls (so a prediction can never
    *  slip in after the first ball of its over), but the DB insert runs
    *  OUTSIDE the mutex in the background — the request no longer waits on
-   *  Neon or queues behind a ball insert. The DB unique constraint
+   *  the DB or queues behind a ball insert. The DB unique constraint
    *  (userId,matchId,cycle,innings,over) still guards duplicates across
    *  restarts; reservations are seeded from pending rows at boot. */
   async createPrediction(userId: string, innings: number, over: number, bucket: Bucket) {
@@ -477,23 +477,6 @@ export class MatchService {
       ok: true as const,
       prediction: { id: `reserved-${reserved.key}`, ...data, points: 0, scored: false, createdAt: new Date().toISOString() },
     };
-  }
-
-  /** A viewer arrived (WS connect or matches/balls API). Wakes a paused
-   *  simulator immediately so the next ball lands within 3s. */
-  noteViewer() {
-    this.lastViewerAt = Date.now();
-    if (this.simulatorPaused) this.wakeSimulator?.();
-  }
-
-  setWsViewers(count: number) {
-    this.wsViewers = count;
-    if (count > 0) this.noteViewer();
-    else this.lastViewerAt = Date.now(); // grace runs from last viewer leaving
-  }
-
-  isIdle(now = Date.now()): boolean {
-    return this.wsViewers === 0 && now - this.lastViewerAt >= this.idleGraceMs;
   }
 
   /** Retention: keep the last `ballRetention` balls; delete older ones in
@@ -554,9 +537,8 @@ export class MatchService {
     return { ballsDeleted, chatDeleted };
   }
 
-  /** Simulator loop: one ball every 2.0-2.5s while viewed (plus grace),
-   *  paused with zero DB writes when idle so Neon can sleep. Only the
-   *  lock holder simulates (Redis or DB lock). */
+  /** Simulator loop: one ball every 2.0-2.5s, 24x7, regardless of
+   *  viewers. Only the lock holder simulates (Redis or DB lock). */
   startSimulator(ownerId: string) {
     let stopped = false;
     let timer: NodeJS.Timeout | null = null;
@@ -568,24 +550,12 @@ export class MatchService {
     };
     const tick = async () => {
       if (stopped) return;
-      if (this.isIdle()) {
-        if (!this.simulatorPaused) {
-          this.simulatorPaused = true;
-          console.log(JSON.stringify({ event: 'simulator_paused_idle', lastSeq: this.lastSeq, graceMs: this.idleGraceMs }));
-        }
-        schedule(Math.min(30000, Math.max(250, this.idleGraceMs)));
-        return;
-      }
-      if (this.simulatorPaused) {
-        this.simulatorPaused = false;
-        console.log(JSON.stringify({ event: 'simulator_woke', lastSeq: this.lastSeq }));
-      }
       const started = Date.now();
       try {
         const holds = await this.bus.acquireLock(`simulator:${MATCH_ID}`, ownerId, 10000).catch(() => true);
         if (holds) {
           const ball = await this.advanceBall();
-          // Retention every ~500 balls (~21 min viewed): rare, batched,
+          // Retention every ~500 balls (~21 min): rare, batched,
           // off the ball path.
           if (ball.seq % 500 === 0) void this.runRetention().catch(() => undefined);
         }
@@ -596,17 +566,9 @@ export class MatchService {
       this.lastSimulatorTickMs = tickMs;
       if (tickMs > 500) console.warn(JSON.stringify({ event: 'slow_simulator_tick', ms: tickMs, seq: this.lastSeq }));
       const base = config.simulatorIntervalMs; const interval = base < 1000 ? base : base - 500 + Math.random() * 500; // 2.0-2.5s at default 2500
-      let wait = Math.max(50, interval - (Date.now() - started));
-      // No WS viewers: wake at grace expiry to pause promptly instead of
-      // bowling one more ball after the grace has already run out.
-      if (this.wsViewers === 0) {
-        wait = Math.min(wait, Math.max(50, this.lastViewerAt + this.idleGraceMs - Date.now()));
-      }
-      schedule(wait);
+      schedule(Math.max(50, interval - (Date.now() - started)));
     };
-    // Wake = cancel the idle sleep and tick NOW (ball within 3s).
-    this.wakeSimulator = () => { if (!stopped) { if (timer) clearTimeout(timer); timer = null; void tick(); } };
     void tick();
-    return () => { stopped = true; if (timer) clearTimeout(timer); this.wakeSimulator = null; };
+    return () => { stopped = true; if (timer) clearTimeout(timer); };
   }
 }

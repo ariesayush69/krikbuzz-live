@@ -55,7 +55,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   });
 
   // Diagnostic counters: DB timeouts + Prisma error codes (e.g. P2024
-  // pool timeout) since boot, exposed on /api/admin/db-health. Neon CPU
+  // pool timeout) since boot, exposed on /api/admin/db-health. database CPU
   // ~1% rules out DB overload; these test the stuck-pool hypothesis.
   const dbDiag = { timeouts: 0, timeoutsByOp: {} as Record<string, number>, prismaErrorCodes: {} as Record<string, number>, lastPrismaErrorAt: null as string | null };
   const recordPrismaError = (err: any) => {
@@ -84,7 +84,7 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }); });
 
   // 60s in-memory user cache: role still comes from the DB on cache fill,
-  // but authenticated requests no longer query Neon every time.
+  // but authenticated requests no longer query the DB every time.
   const userCache = new Map<string, { user: { id: string; email: string; name: string; role: string }; expires: number }>();
 
   // ONE bounded DB attempt, never a retry: Promise.race cannot cancel the
@@ -238,7 +238,6 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
 
   // ---- Matches & balls (M2) ----
   app.get('/api/matches', (_req, res) => {
-    service.noteViewer(); // API viewer: wakes paused simulator (ball <3s)
     const card = service.scorecard;
     res.json({
       matches: [{
@@ -252,7 +251,6 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
 
   app.get('/api/matches/:id/balls', async (req, res) => {
     if (!matchOr404(req, res)) return;
-    service.noteViewer();
     const sinceRaw = req.query.since;
     const since = sinceRaw === undefined ? 0 : Number(sinceRaw);
     if (!Number.isFinite(since) || since < 0) return res.status(400).json({ error: 'since must be a non-negative number' });

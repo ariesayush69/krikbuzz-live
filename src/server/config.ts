@@ -21,20 +21,17 @@ export const config = {
   // priority over commentary (reserve). Sized for ~15 RPM / 500 RPD free tier.
   llmRpmLimit: num(process.env.LLM_RPM_LIMIT, 10),
   llmDailyLimit: num(process.env.LLM_DAILY_LIMIT, 450),
-  commentaryLlmPerMin: num(process.env.COMMENTARY_LLM_PER_MIN, 3),
-  commentaryLlmDaily: num(process.env.COMMENTARY_LLM_DAILY, 200),
+  commentaryLlmPerMin: num(process.env.COMMENTARY_LLM_PER_MIN, 6), // per-ball attempts; demand 24/min, caps keep free tier safe
+  commentaryLlmDaily: num(process.env.COMMENTARY_LLM_DAILY, 300),
   askLlmPerMin: num(process.env.ASK_LLM_PER_MIN, 5),
   askLlmDaily: num(process.env.ASK_LLM_DAILY, 150),
   moderationLlmPerMin: num(process.env.MODERATION_LLM_PER_MIN, 5),
   moderationLlmDaily: num(process.env.MODERATION_LLM_DAILY, 100),
   llm429CooldownMs: num(process.env.LLM_429_COOLDOWN_MS, 60000),
-  commentaryBatchSize: num(process.env.COMMENTARY_BATCH_SIZE, 6),
-  commentaryBatchMaxWaitMs: num(process.env.COMMENTARY_BATCH_MAX_WAIT_MS, 45000), // long-stop only; full 6-ball batches flush first
   simulatorIntervalMs: num(process.env.SIMULATOR_INTERVAL_MS, 2500),
-  // Idle/retention (free-tier survival to 31 Jan): simulator pauses DB
-  // writes after this long with no viewer so Neon can scale to zero;
-  // only the last BALL_RETENTION balls are kept (seq never resets).
-  idleGraceMs: num(process.env.IDLE_GRACE_MS, 600000),
-  ballRetention: num(process.env.BALL_RETENTION, 20000),
+  // Retention (Supabase free-tier survival to 31 Jan): simulator runs
+  // 24x7; only the latest BALL_RETENTION balls + commentary are kept
+  // (seq never resets, leaderboard/predictions/users never deleted).
+  ballRetention: num(process.env.BALL_RETENTION, 50000),
   chatRetention: num(process.env.CHAT_RETENTION, 500),
 };

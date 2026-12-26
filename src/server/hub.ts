@@ -35,7 +35,7 @@ export class Hub {
     service.commentary.hasWatchers = () => this.clientCount() > 0;
     this.heartbeat = setInterval(() => {
       for (const c of this.clients) {
-        if (!c.alive) { c.ws.terminate(); this.clients.delete(c); this.service.setWsViewers(this.clients.size); continue; }
+        if (!c.alive) { c.ws.terminate(); this.clients.delete(c); continue; }
         c.alive = false;
         try { c.ws.ping(); } catch { /* dropped below */ }
       }
@@ -51,10 +51,7 @@ export class Hub {
     const client: Client = { ws, matchId, live: false, buffer: [], lastSentSeq: -1, alive: true };
     // 1. Subscribe first and buffer everything live from this moment.
     this.clients.add(client);
-    // Viewer arrival wakes a paused simulator immediately (ball <3s);
-    // the wake ball is buffered above and flushed after replay, deduped.
-    this.service.setWsViewers(this.clients.size);
-    const drop = () => { this.clients.delete(client); this.service.setWsViewers(this.clients.size); };
+    const drop = () => { this.clients.delete(client); };
     ws.on('pong', () => { client.alive = true; });
     ws.on('close', drop);
     ws.on('error', drop);
@@ -114,7 +111,7 @@ export class Hub {
 
   private sendRaw(client: Client, payload: string) {
     if (client.ws.readyState !== WebSocket.OPEN) return;
-    if (client.ws.bufferedAmount > 1_000_000) { client.ws.terminate(); this.clients.delete(client); this.service.setWsViewers(this.clients.size); return; }
+    if (client.ws.bufferedAmount > 1_000_000) { client.ws.terminate(); this.clients.delete(client); return; }
     client.ws.send(payload);
   }
 

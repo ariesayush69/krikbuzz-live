@@ -1,6 +1,5 @@
 import type { BallDTO, Scorecard } from '../shared/types.js';
 import { ALL_PLAYERS } from './cricket.js';
-import { config } from './config.js';
 import type { LlmProvider } from './llm.js';
 
 const NUMBER_WORDS: Record<string, number> = {
@@ -103,29 +102,22 @@ export function templateCommentary(ball: BallDTO, card: Scorecard): string {
 
 export interface CommentaryStats { llm: number; template: number; }
 export interface CommentaryDiag {
-  batches: number; linesReceived: number; linesValidated: number;
-  linesRejected: number; linesMissing: number; parseFailures: number;
-  llmNullBatches: number; ballsInBatches: number;
+  attempts: number; linesReceived: number; linesValidated: number;
+  linesRejected: number; llmNull: number;
 }
 
-interface PendingBall { ball: BallDTO; card: Scorecard; }
-
 /**
- * Template commentary rides with every ball immediately (no placeholder);
- * batched AI lines replace the template for the same ballSeq when they land.
- * - Zero WS clients on the match => template lines only, zero LLM spend.
- * - Otherwise balls batch (up to COMMENTARY_BATCH_SIZE, flush on batch full /
- *   over end / innings end / max wait). One batch request = 1 LLM request.
- * - Each line is generated from that ball's labelled facts only and validated
- *   against that ball; invalid/missing lines fall back to templates.
- * - Every ball ends with exactly one stored line; source logged per line.
+ * Template commentary rides with every ball immediately (no placeholder).
+ * Per ball, when at least one watcher is connected, ONE AI attempt is made
+ * in the background (never delays broadcast); a grounded-validated AI line
+ * replaces the template for the same ballSeq. Zero watchers => zero LLM
+ * spend. Budget caps + 429 circuit breaker live in llm.ts: on budget skip,
+ * 429, timeout or validation failure the template simply stands.
+ * Every ball ends with exactly one stored line; source logged per line.
  */
 export class CommentaryService {
   stats: CommentaryStats = { llm: 0, template: 0 };
-  diag: CommentaryDiag = { batches: 0, linesReceived: 0, linesValidated: 0, linesRejected: 0, linesMissing: 0, parseFailures: 0, llmNullBatches: 0, ballsInBatches: 0 };
-  private pending: PendingBall[] = [];
-  private timer: NodeJS.Timeout | null = null;
-  private flushing = false;
+  diag: CommentaryDiag = { attempts: 0, linesReceived: 0, linesValidated: 0, linesRejected: 0, llmNull: 0 };
   /** Final source per ball this session, so a template->AI upgrade moves
    *  the count instead of double-counting. */
   private sourceBySeq = new Map<number, 'llm' | 'template'>();
@@ -137,29 +129,47 @@ export class CommentaryService {
     private broadcast: (msg: unknown) => void,
   ) {}
 
-  /** Template line is emitted IMMEDIATELY (returned so it rides with the
-   *  ball broadcast — the UI never shows a placeholder). If a watcher is
-   *  connected, the ball also joins the AI batch; a validated AI line later
-   *  replaces the template for the same ballSeq. */
+  /** Template line emitted IMMEDIATELY (returned so it rides with the ball
+   *  broadcast). If a watcher is connected, one background AI attempt for
+   *  this ball only; a validated line later replaces the template. */
   enqueue(ball: BallDTO, card: Scorecard): string {
     const template = templateCommentary(ball, card);
     this.emit(ball, template, 'template');
-    if (this.llm && this.hasWatchers()) {
-      this.pending.push({ ball, card });
-      const inn = card.innings[ball.innings - 1];
-      // Flush only a FULL batch (or innings/match end): flushing small
-      // partial batches at every over end + timer ate the 3-batches/min
-      // cap and starved acceptance (live: 6 calls, +7 budget skips, +3 AI
-      // lines in 120s). A full 6-ball batch every ~15s = 4/min demand vs
-      // 3/min cap, so ~18 AI lines/min max is the designed ceiling.
-      if (this.pending.length >= config.commentaryBatchSize || inn.complete || card.matchComplete) {
-        void this.flush();
-      } else if (!this.timer) {
-        this.timer = setTimeout(() => { this.timer = null; void this.flush(); }, config.commentaryBatchMaxWaitMs);
-        this.timer.unref?.();
-      }
-    }
+    if (this.llm && this.hasWatchers()) void this.attemptAi(ball, card);
     return template;
+  }
+
+  private async attemptAi(ball: BallDTO, card: Scorecard) {
+    if (!this.llm) return;
+    const inn = card.innings[ball.innings - 1];
+    const facts = {
+      ballSeq: ball.seq, striker: ball.striker, bowler: ball.bowler,
+      batterRuns: ball.batterRuns, extras: ball.extras, extraType: ball.extraType,
+      wicket: ball.wicket, wicketType: ball.wicketType, dismissed: ball.dismissed,
+      over: ball.over, innings: ball.innings, teamScore: inn?.runs, wicketsDown: inn?.wickets,
+    };
+    this.diag.attempts += 1;
+    const out = await this.llm.complete(
+      'Write ONE cricket commentary line for this ball, MAX 20 words, using ONLY the labelled facts. ' +
+      'STRICT RULES (lines breaking them are discarded): ' +
+      '(1) NEVER use number words: no one/two/three/four/five/six/seven/eight/nine/ten/eleven/twelve/single/couple. ' +
+      'Say "boundary" not "four", "maximum" not "six". ' +
+      '(2) Digits ONLY if exactly equal to batterRuns, teamScore or wicketsDown facts; safest is no digits at all. ' +
+      '(3) Name ONLY the striker or bowler from the facts; never anyone else. ' +
+      '(4) No invented events, shots, fielders, crowd or weather. ' +
+      'Reply with ONLY the commentary line, no JSON, no quotes.',
+      JSON.stringify(facts),
+      8000, 'commentary', 120,
+    ).catch(() => null);
+    if (!out) { this.diag.llmNull += 1; return; } // budget skip / 429 cooldown / timeout: template stands
+    const line = out.trim().replace(/^"|"$/g, '');
+    this.diag.linesReceived += 1;
+    if (validateCommentary(line, ball, card)) {
+      this.diag.linesValidated += 1;
+      this.emit(ball, line, 'llm');
+    } else {
+      this.diag.linesRejected += 1;
+    }
   }
 
   private emit(ball: BallDTO, text: string, source: 'llm' | 'template') {
@@ -174,75 +184,5 @@ export class CommentaryService {
     console.log(JSON.stringify({ event: 'commentary', ballSeq: ball.seq, source, llmTotal: this.stats.llm, templateTotal: this.stats.template }));
     void this.save(ball.seq, text, source);
     this.broadcast({ type: 'commentary', matchId: ball.matchId, ballSeq: ball.seq, text, source, stats: { ...this.stats } });
-  }
-
-  async flush() {
-    if (this.flushing || !this.pending.length) return;
-    this.flushing = true;
-    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-    const batch = this.pending.splice(0, config.commentaryBatchSize);
-    try {
-      let lines = new Map<number, string>();
-      if (this.llm && this.hasWatchers()) {
-        const facts = batch.map(({ ball, card }) => {
-          const inn = card.innings[ball.innings - 1];
-          return {
-            ballSeq: ball.seq, striker: ball.striker, nonStriker: ball.nonStriker, bowler: ball.bowler,
-            batterRuns: ball.batterRuns, extras: ball.extras, extraType: ball.extraType,
-            wicket: ball.wicket, wicketType: ball.wicketType, dismissed: ball.dismissed,
-            over: ball.over, innings: ball.innings, teamScore: inn?.runs, wicketsDown: inn?.wickets,
-          };
-        });
-        this.diag.batches += 1;
-        this.diag.ballsInBatches += batch.length;
-        const out = await this.llm.complete(
-          'Write ONE cricket commentary line per ball, MAX 20 words, using ONLY that ball\'s labelled facts. ' +
-          'STRICT RULES (lines breaking them are discarded): ' +
-          '(1) NEVER use number words: no one/two/three/four/five/six/seven/eight/nine/ten/eleven/twelve/single/couple. ' +
-          'Say "boundary" not "four", "maximum" not "six", "dot ball" not "no run" wording with numbers. ' +
-          '(2) Digits ONLY if exactly equal to that ball\'s batterRuns, teamScore or wicketsDown facts; safest is no digits at all. ' +
-          '(3) Name ONLY the striker or bowler from that ball\'s facts; never the nonStriker or anyone else. ' +
-          '(4) No invented events, shots, fielders, crowd or weather. ' +
-          'Acceptable shape examples (placeholders, copy the shape not the words): ' +
-          '"<striker> drives <bowler> to the boundary." / "<bowler> beats <striker> outside off, dot ball." / ' +
-          '"<striker> works <bowler> into the gap and crosses." ' +
-          'Reply ONLY a JSON array, one object per ball: [{"ballSeq":1,"line":"..."}].',
-          JSON.stringify({ balls: facts }),
-          8000, 'commentary', 700,
-        );
-        if (!out) {
-          this.diag.llmNullBatches += 1; // budget skip / 429 cooldown / timeout
-        } else {
-          try {
-            const cleaned = out.replace(/```json|```/g, '').trim();
-            const start = cleaned.indexOf('['); const end = cleaned.lastIndexOf(']');
-            const parsed = JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned);
-            if (!Array.isArray(parsed)) throw new Error('not array');
-            for (const item of parsed) {
-              if (typeof item?.ballSeq === 'number' && typeof item?.line === 'string') lines.set(item.ballSeq, item.line);
-            }
-            this.diag.linesReceived += lines.size;
-          } catch { this.diag.parseFailures += 1; lines = new Map(); }
-        }
-      }
-      // Only validated AI lines replace the template already shown;
-      // invalid/missing lines leave the template in place (no re-emit).
-      let validated = 0, rejected = 0, missing = 0;
-      for (const { ball, card } of batch) {
-        const line = lines.get(ball.seq);
-        if (!line) { missing += 1; continue; }
-        if (validateCommentary(line, ball, card)) {
-          validated += 1;
-          this.emit(ball, line.trim(), 'llm');
-        } else rejected += 1;
-      }
-      this.diag.linesValidated += validated;
-      this.diag.linesRejected += rejected;
-      this.diag.linesMissing += missing;
-      console.log(JSON.stringify({ event: 'commentary_batch', balls: batch.length, linesReceived: lines.size, validated, rejected, missing, diag: { ...this.diag } }));
-    } finally {
-      this.flushing = false;
-      if (this.pending.length >= config.commentaryBatchSize) void this.flush();
-    }
   }
 }
