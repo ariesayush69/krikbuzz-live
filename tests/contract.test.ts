@@ -69,6 +69,34 @@ describe('auth and roles (M1)', () => {
     expect(res.body.user.role).toBe('admin');
     adminToken = res.body.token;
   });
+  it('login miss is instant 401 with zero DB queries when index loaded', async () => {
+    expect(world.service.userIndexLoaded).toBe(true);
+    const orig = world.prisma.user.findUnique.bind(world.prisma.user);
+    let calls = 0;
+    (world.prisma.user as any).findUnique = (...args: any[]) => { calls += 1; return (orig as any)(...args); };
+    try {
+      const res = await request(world.app).post('/api/auth/login')
+        .send({ email: 'nobody-here@test.local', password: 'whatever123' });
+      expect(res.status).toBe(401);
+      expect(calls).toBe(0);
+    } finally {
+      (world.prisma.user as any).findUnique = orig;
+    }
+  });
+  it('old user can login after simulated restart (index rebuilt from DB)', async () => {
+    const { MatchService } = await import('../src/server/service.js');
+    const { createApp } = await import('../src/server/app.js');
+    const { createBus } = await import('../src/server/bus.js');
+    const service2 = new MatchService(world.prisma, createBus(), null);
+    await service2.init();
+    expect(service2.userIndexLoaded).toBe(true);
+    expect(service2.userIndex.has('fan@test.local')).toBe(true);
+    const app2 = createApp(world.prisma, createBus(), service2, null);
+    const res = await request(app2).post('/api/auth/login')
+      .send({ email: 'fan@test.local', password: 'secret123' });
+    expect(res.status).toBe(200);
+    expect(res.body.user.email).toBe('fan@test.local');
+  });
   it('no token 401, bad token 401', async () => {
     expect((await request(world.app).post('/api/matches/demo/chat').send({ text: 'hi' })).status).toBe(401);
     expect((await request(world.app).post('/api/matches/demo/chat')

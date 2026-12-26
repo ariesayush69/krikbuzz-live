@@ -54,6 +54,14 @@ export class MatchService {
    *  queries beats tuning them. (Single instance; a user created elsewhere
    *  is fetched once on index miss and then indexed.) */
   userIndex = new Map<string, { id: string; email: string; name: string; role: string; passwordHash: string }>();
+  /** Same users by id, for requireAuth: zero DB queries when loaded. */
+  userById = new Map<string, { id: string; email: string; name: string; role: string; passwordHash: string }>();
+  /** True only when the boot user-index load SUCCEEDED. When true the
+   *  index is authoritative (single instance): a login miss is an instant
+   *  401 with ZERO DB queries, instead of a bounded-but-stacking lookup
+   *  whose Promise.race timeout does not cancel the Prisma query or free
+   *  its pool slot (the 18-23s login-nonexistent live timings). */
+  userIndexLoaded = false;
   /** Prediction reservations made under the ball mutex; DB insert happens
    *  outside the mutex in the background (unique constraint still guards). */
   private reservedPredictions = new Set<string>();
@@ -66,6 +74,7 @@ export class MatchService {
   /** Diagnostic timings (admin db-health): last DB write costs + queue. */
   lastBallInsertMs: number | null = null;
   lastCommentaryFlushMs: number | null = null;
+  lastSimulatorTickMs: number | null = null;
   get commentaryQueueDepth() { return this.commentaryQueue.size; }
   get pendingPredictionInserts() { return this.predictionInserts.size; }
   private persistedCycle = 1;
@@ -103,8 +112,15 @@ export class MatchService {
     }
     await this.rebuildFromDb();
     await this.refreshLeaderboard();
-    const users = await this.prisma.user.findMany().catch(() => []);
-    for (const u of users) this.userIndex.set(u.email, u);
+    try {
+      const users = await this.prisma.user.findMany();
+      for (const u of users) this.registerUser(u);
+      this.userIndexLoaded = true;
+      console.log(JSON.stringify({ event: 'user_index_loaded', users: users.length }));
+    } catch (err) {
+      // Index stays unloaded: login falls back to one bounded DB lookup.
+      console.warn(JSON.stringify({ event: 'user_index_load_failed', error: err instanceof Error ? err.message : String(err) }));
+    }
     const pendingRows = await this.prisma.prediction.findMany({
       where: { matchId: MATCH_ID, scored: false },
       select: { userId: true, cycle: true, innings: true, over: true },
@@ -378,6 +394,7 @@ export class MatchService {
 
   registerUser(u: { id: string; email: string; name: string; role: string; passwordHash: string }) {
     this.userIndex.set(u.email, u);
+    this.userById.set(u.id, u);
   }
 
   /** Prediction window-lock semantics: validation + reservation happen
@@ -447,6 +464,7 @@ export class MatchService {
         console.error('[simulator] tick failed, will retry:', err instanceof Error ? err.message : err);
       }
       const tickMs = Date.now() - started;
+      this.lastSimulatorTickMs = tickMs;
       if (tickMs > 500) console.warn(JSON.stringify({ event: 'slow_simulator_tick', ms: tickMs, seq: this.lastSeq }));
       const base = config.simulatorIntervalMs; const interval = base < 1000 ? base : base - 500 + Math.random() * 500; // 2.0-2.5s at default 2500
       const wait = Math.max(50, interval - (Date.now() - started));

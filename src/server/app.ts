@@ -54,12 +54,65 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     next();
   });
 
+  // Diagnostic counters: DB timeouts + Prisma error codes (e.g. P2024
+  // pool timeout) since boot, exposed on /api/admin/db-health. Neon CPU
+  // ~1% rules out DB overload; these test the stuck-pool hypothesis.
+  const dbDiag = { timeouts: 0, timeoutsByOp: {} as Record<string, number>, prismaErrorCodes: {} as Record<string, number>, lastPrismaErrorAt: null as string | null };
+  const recordPrismaError = (err: any) => {
+    const code = typeof err?.code === 'string' ? err.code : null;
+    if (code) {
+      dbDiag.prismaErrorCodes[code] = (dbDiag.prismaErrorCodes[code] ?? 0) + 1;
+      dbDiag.lastPrismaErrorAt = new Date().toISOString();
+      console.warn(JSON.stringify({ event: 'prisma_error', code }));
+    }
+  };
+  // Event-loop lag sampler: setTimeout drift every 500ms (CPU saturation
+  // on the 0.1-CPU instance shows up here before anywhere else).
+  let eventLoopLagMs = 0; let eventLoopLagMaxMs = 0;
+  {
+    let expected = Date.now() + 500;
+    const sampler = setInterval(() => {
+      const now = Date.now();
+      eventLoopLagMs = Math.max(0, now - expected);
+      eventLoopLagMaxMs = Math.max(eventLoopLagMaxMs, eventLoopLagMs);
+      expected = now + 500;
+    }, 500);
+    sampler.unref?.();
+  }
+
   // Tiny health endpoint (also the uptime-ping target on free hosting).
   app.get('/api/health', (_req, res) => { res.json({ status: 'ok' }); });
 
   // 60s in-memory user cache: role still comes from the DB on cache fill,
   // but authenticated requests no longer query Neon every time.
   const userCache = new Map<string, { user: { id: string; email: string; name: string; role: string }; expires: number }>();
+
+  // ONE bounded DB attempt, never a retry: Promise.race cannot cancel the
+  // Prisma query, so a retry stacks another query on the same small pool
+  // (connection_limit=5) while the first still holds its slot — that
+  // stacking is how single lookups became 18-37s live. Callers decide:
+  // instant 401/409 from memory, or 503, never a 30s hang.
+  class DbTimeoutError extends Error {}
+  async function boundedDb<T>(op: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        fn(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DbTimeoutError(`db timeout ${op}`)), timeoutMs); }),
+      ]);
+    } catch (err) {
+      if (err instanceof DbTimeoutError) {
+        dbDiag.timeouts += 1;
+        dbDiag.timeoutsByOp[op] = (dbDiag.timeoutsByOp[op] ?? 0) + 1;
+        console.warn(JSON.stringify({ event: 'db_timeout', op, timeoutMs }));
+      } else {
+        recordPrismaError(err);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   async function requireAuth(req: Request, res: Response, next: NextFunction) {
     const header = req.headers.authorization ?? '';
@@ -72,7 +125,15 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
       const cached = userCache.get(payload.sub);
       let user = cached && cached.expires > Date.now() ? cached.user : null;
       if (!user) {
-        user = await prisma.user.findUnique({ where: { id: payload.sub }, select: { id: true, email: true, name: true, role: true } });
+        const indexed = service.userById.get(payload.sub);
+        if (indexed) user = publicUser(indexed);
+        else if (!service.userIndexLoaded) {
+          // Index never loaded: one bounded lookup, then index it.
+          const row = await boundedDb('auth_lookup', 2000, () =>
+            prisma.user.findUnique({ where: { id: payload.sub } })).catch(() => null);
+          if (row) { service.registerUser(row); user = publicUser(row); }
+        }
+        // Index loaded + id unknown = invalid token, zero DB queries.
         if (user) userCache.set(payload.sub, { user, expires: Date.now() + 60_000 });
       }
       if (!user) return res.status(401).json({ error: 'invalid token' });
@@ -89,26 +150,6 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
   }
 
   // ---- Auth (M1) ----
-  // Bounded DB wait + one retry: a stalled pooler connection (the 37s
-  // login outlier) must not hold a request hostage. Logs attribute the
-  // next outlier: dbMs vs hashMs vs totalMs, plus timeout/retry events.
-  async function withDbTimeout<T>(op: string, fn: () => Promise<T>, timeoutMs = 6000): Promise<T> {
-    let lastErr: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await Promise.race([
-          fn(),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`db timeout ${op}`)), timeoutMs)),
-        ]);
-      } catch (err: any) {
-        lastErr = err;
-        if (err?.code === 'P2002') throw err; // unique violation: definitive
-        console.warn(JSON.stringify({ event: 'db_timeout_retry', op, attempt, error: err instanceof Error ? err.message : String(err) }));
-      }
-    }
-    throw lastErr;
-  }
-
   app.post('/api/auth/signup', async (req, res) => {
     const started = Date.now();
     const parsed = signupSchema.safeParse(req.body);
@@ -122,26 +163,33 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const hashMs = Date.now() - hashStarted;
     const dbStarted = Date.now();
     try {
-      const user = await withDbTimeout('signup_create', () =>
+      // Single bounded insert (8s): no retry stacking on the pool.
+      const user = await boundedDb('signup_create', 8000, () =>
         prisma.user.create({ data: { email, name: parsed.data.name, passwordHash, role: 'fan' } }));
       service.registerUser(user);
       userCache.set(user.id, { user: publicUser(user), expires: Date.now() + 60_000 });
       console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
       return res.status(201).json({ token: signToken(user), user: publicUser(user) });
     } catch (err: any) {
-      if (err?.code === 'P2002') {
-        // Either a real duplicate, or our own first attempt landed after a
-        // timeout and the retry hit the unique constraint.
-        const existing = await prisma.user.findUnique({ where: { email } }).catch(() => null);
+      if (err?.code === 'P2002' || err instanceof DbTimeoutError) {
+        // Duplicate, or the insert may have landed after our timeout:
+        // one bounded recovery lookup decides 201 (ours) / 409 / 503.
+        const existing = await boundedDb('signup_recover', 2000, () =>
+          prisma.user.findUnique({ where: { email } })).catch(() => null);
         if (existing && existing.passwordHash === passwordHash) {
           service.registerUser(existing);
           console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', recovered: true, dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
           return res.status(201).json({ token: signToken(existing), user: publicUser(existing) });
         }
-        if (existing) service.registerUser(existing);
-        return res.status(409).json({ error: 'email already registered' });
+        if (existing) {
+          service.registerUser(existing);
+          return res.status(409).json({ error: 'email already registered' });
+        }
+        console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', timeout: true, dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
+        return res.status(503).json({ error: 'database busy, please retry signup' });
       }
-      throw err;
+      console.log(JSON.stringify({ event: 'auth_timing', op: 'signup', error: err instanceof Error ? err.message : String(err), dbMs: Date.now() - dbStarted, hashMs, totalMs: Date.now() - started }));
+      return res.status(503).json({ error: 'database busy, please retry signup' });
     }
   });
 
@@ -153,16 +201,19 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     // Login reads the in-memory user index: zero DB queries on the hot path.
     let user = service.userIndex.get(email) ?? null;
     let dbMs = 0;
-    if (!user) {
+    if (!user && !service.userIndexLoaded) {
+      // Index never loaded at boot: ONE bounded lookup (2s, no retry),
+      // then index the user. When the index IS loaded a miss means the
+      // user does not exist: instant 401 below, zero DB queries.
       const dbStarted = Date.now();
-      user = await withDbTimeout('login_lookup', () => prisma.user.findUnique({ where: { email } })).catch(() => null);
+      user = await boundedDb('login_lookup', 2000, () => prisma.user.findUnique({ where: { email } })).catch(() => null);
       dbMs = Date.now() - dbStarted;
       if (user) service.registerUser(user);
     }
     const hashStarted = Date.now();
     const ok = !!user && (await verifyPassword(parsed.data.password, user.passwordHash));
     const hashMs = Date.now() - hashStarted;
-    console.log(JSON.stringify({ event: 'auth_timing', op: 'login', cacheHit: dbMs === 0, dbMs, hashMs, totalMs: Date.now() - started }));
+    console.log(JSON.stringify({ event: 'auth_timing', op: 'login', cacheHit: dbMs === 0, indexLoaded: service.userIndexLoaded, dbMs, hashMs, totalMs: Date.now() - started }));
     if (!user || !ok) return res.status(401).json({ error: 'invalid email or password' });
     userCache.set(user.id, { user: publicUser(user), expires: Date.now() + 60_000 });
     return res.json({ token: signToken(user), user: publicUser(user) });
@@ -237,9 +288,19 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     if (await isAbusive(parsed.data.text, llm)) {
       return res.status(422).json({ error: 'message blocked by moderation' });
     }
-    const message = await prisma.chatMessage.create({
-      data: { matchId: MATCH_ID, userId: req.user!.id, userName: req.user!.name, text: parsed.data.text },
-    });
+    const chatStarted = Date.now();
+    let message;
+    try {
+      // Stored before broadcast, but bounded: a stalled insert returns
+      // 503 instead of hanging the request (and stacking pool slots).
+      message = await boundedDb('chat_create', 5000, () => prisma.chatMessage.create({
+        data: { matchId: MATCH_ID, userId: req.user!.id, userName: req.user!.name, text: parsed.data.text },
+      }));
+    } catch {
+      console.log(JSON.stringify({ event: 'chat_timing', ok: false, totalMs: Date.now() - chatStarted }));
+      return res.status(503).json({ error: 'database busy, please retry sending' });
+    }
+    console.log(JSON.stringify({ event: 'chat_timing', ok: true, totalMs: Date.now() - chatStarted }));
     const payload = { type: 'chat', matchId: MATCH_ID, id: message.id, userId: message.userId, name: message.userName, text: message.text, createdAt: message.createdAt.toISOString() };
     service.pushChat({ id: payload.id, userId: payload.userId, name: payload.name, text: payload.text, createdAt: payload.createdAt });
     await bus.publish(EVENTS_CHANNEL, payload);
@@ -253,8 +314,10 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     if (!parsed.success) return res.status(400).json({ error: 'invalid input: question required' });
     const key = `ask:${req.ip ?? 'unknown'}`;
     if (!(await bus.rateLimit(key, 20, 60000))) return res.status(429).json({ error: 'rate limit: too many questions, wait a minute' });
-    const { intent, player } = await mapIntent(parsed.data.question, llm);
+    const askStarted = Date.now();
+    const { intent, player, keywordHit, llmMs } = await mapIntent(parsed.data.question, llm);
     const answer = answerIntent(intent, player, service.scorecard!, service.cycleBalls);
+    console.log(JSON.stringify({ event: 'ask_timing', intent, keywordHit, llmMs, totalMs: Date.now() - askStarted }));
     return res.json({ answer, intent });
   });
 
@@ -322,7 +385,17 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
         pendingPredictions: service.pendingPredictions,
         pendingPredictionInserts: service.pendingPredictionInserts,
         userIndexSize: service.userIndex.size,
+        userIndexLoaded: service.userIndexLoaded,
+        lastSimulatorTickMs: service.lastSimulatorTickMs,
       },
+      process: {
+        rssMb: Math.round(process.memoryUsage().rss / 1048576),
+        heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576),
+        heapTotalMb: Math.round(process.memoryUsage().heapTotal / 1048576),
+        uptimeS: Math.round(process.uptime()),
+        eventLoopLagMs, eventLoopLagMaxMs,
+      },
+      dbDiag,
     });
   });
 
