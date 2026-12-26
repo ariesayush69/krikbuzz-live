@@ -11,7 +11,7 @@ import { MATCH_ID, MatchService, ballToDTO } from './service.js';
 import { isAbusive } from './moderation.js';
 import { answerIntent, mapIntent } from './ask.js';
 import { llmStats, type LlmProvider } from './llm.js';
-import { hashPassword, verifyPassword } from './password.js';
+import { hashPassword, needsRehash, verifyPassword } from './password.js';
 
 declare global {
   namespace Express { interface Request { user?: { id: string; email: string; name: string; role: string }; } }
@@ -215,6 +215,21 @@ export function createApp(prisma: PrismaClient, bus: Bus, service: MatchService,
     const hashMs = Date.now() - hashStarted;
     console.log(JSON.stringify({ event: 'auth_timing', op: 'login', cacheHit: dbMs === 0, indexLoaded: service.userIndexLoaded, dbMs, hashMs, totalMs: Date.now() - started }));
     if (!user || !ok) return res.status(401).json({ error: 'invalid email or password' });
+    if (needsRehash(user.passwordHash)) {
+      // Upgrade old-format hashes to argon2id in the background: never
+      // delays the login response, never breaks login if it fails.
+      const upgrading = user;
+      void (async () => {
+        try {
+          const passwordHash = await hashPassword(parsed.data.password);
+          const updated = await prisma.user.update({ where: { id: upgrading.id }, data: { passwordHash } });
+          service.registerUser(updated);
+          console.log(JSON.stringify({ event: 'password_rehash', userId: upgrading.id }));
+        } catch (err) {
+          console.warn(JSON.stringify({ event: 'password_rehash_failed', userId: upgrading.id, error: err instanceof Error ? err.message : String(err) }));
+        }
+      })();
+    }
     userCache.set(user.id, { user: publicUser(user), expires: Date.now() + 60_000 });
     return res.json({ token: signToken(user), user: publicUser(user) });
   });
